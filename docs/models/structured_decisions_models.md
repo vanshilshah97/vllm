@@ -433,9 +433,10 @@ vllm serve baselabs/mammoth-1
 
 `NemotronForDecision` checkpoints are a bidirectional Ministral 3 backbone
 with a vocabulary head. Each question is one forward pass over its own prompt,
-read at the prompt's final mask token. Serving one requires Transformers
-5.23.0 or newer and works without `--trust-remote-code`. `<model>` is the
-checkpoint's local directory or Hugging Face repository:
+read at the prompt's final mask token. With [packed reads](#packed-reads) on,
+the questions of a request share one forward pass. Serving one requires
+Transformers 5.23.0 or newer and works without `--trust-remote-code`.
+`<model>` is the checkpoint's local directory or Hugging Face repository:
 
 ```bash
 vllm serve <model>
@@ -465,3 +466,47 @@ vllm serve <model>
 - A raw generation request reads the prompt for its first token only, so the
   model's config sets `max_new_tokens` to 1 unless
   `--override-generation-config` sets it. Send the complete prompt.
+
+#### Packed reads
+
+A packed read is one forward pass for the questions a request asks about one
+state: the template header and the serialized state once, then the rest of
+each question's prompt. Packed reads are off by default. A checkpoint turns
+them on with `"packed_read": true` in its `config.json`, and `--hf-overrides`
+turns them on or off for a server:
+
+```bash
+vllm serve <model> --hf-overrides '{"packed_read": true}'
+```
+
+- The value is JSON `true` or `false`. The server does not start with another
+  value, such as the string that `--hf-overrides.packed_read False` gives, or
+  with a key that differs from `packed_read` only by a hyphen, a trailing `s`
+  or its case. Give all overrides in one spelling: a `--hf-overrides.<key>`
+  argument replaces a JSON `--hf-overrides` on the same command line. The
+  startup log says which read the server does.
+- Answers differ from one read per question. In a packed read the shared
+  tokens attend to each other, and each question attends to them and to
+  itself. In its own prompt the state also attends to the question. A request
+  with one question is still one read of its own prompt.
+- A read has to fit `--max-model-len` and the checkpoint's input limit, as a
+  prompt does, and gathers at most 1,048,576 key rows of attention. A larger
+  request is split into several reads. Only the last question of a read can
+  have more options than `--max-logprobs`, which has to be at least 1. `usage`
+  counts each read once: its prompt, with the shared tokens once, and one
+  output token.
+- Packed reads run on FlashAttention in float16 or bfloat16. The server does
+  not start with another `--dtype`, with an `--attention-backend` other than
+  `FLASH_ATTN`, or where FlashAttention is not available.
+- The API server gives the engine the layout of a packed prompt as
+  `segment_lengths`. A `/v1/completions` or `/v1/chat/completions` request
+  that sends this key in `vllm_xargs` returns 400 in both settings. With
+  packed reads on, a request that carries whole sampling params
+  (`/inference/v1/generate`, or the Python API) is admitted when it scores
+  prompt rows that show its lengths add up to the prompt.
+- The check runs in vLLM's Python frontend (the API server and the `LLM`
+  class), not in the Rust frontend, and an engine started with `--headless`
+  reads the switch from its own command line. Give every process of a
+  deployment the same value: an engine with packed reads off reads a packed
+  prompt as a plain one, without an error, when its API server has them on or
+  when the Rust frontend passes the request on.

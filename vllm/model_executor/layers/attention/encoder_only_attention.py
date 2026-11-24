@@ -93,8 +93,9 @@ class EncoderOnlyAttention(Attention):
         `get_name()` must be the name of a registered `AttentionBackendEnum`
         member.
 
-        Of the in-tree models, only the BERT classes (`BertModel`,
-        `BertPoolingModel` and their layers) pass `attn_backend` through."""
+        Of the in-tree models, the BERT classes (`BertModel`,
+        `BertPoolingModel` and their layers), `LlamaAttention` and
+        `MistralAttention` pass `attn_backend` through."""
         dtype = torch.get_default_dtype()
 
         if cache_config is not None:

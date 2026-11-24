@@ -1389,8 +1389,19 @@ class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
 class NemotronDecisionConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from .nemotron_packed_layout import (
+            PACKED_READ,
+            check_packed_read_key,
+            packed_read,
+        )
+
         config = model_config.hf_config
         config.is_causal = False
+        # The API server's strategy and the engine's model read the bool
+        # stored here; a value that is not one stops the server, and so does
+        # a misspelled key.
+        check_packed_read_key(config)
+        setattr(config, PACKED_READ, packed_read(config))
         # The Ministral3 checkpoint keeps its Llama 4 query scaling in RoPE.
         rope = config.rope_parameters
         if (beta := rope.get("llama_4_scaling_beta")) is not None:
@@ -1441,10 +1452,72 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
                 f"{max_step_tokens}"
             )
 
+    @staticmethod
+    def _configure_reads(vllm_config: "VllmConfig") -> None:
+        """Log which read the server does, register the check of the layout a
+        request can send, and refuse what packed reads cannot run on."""
+        import torch
+
+        from vllm.v1.attention.backends.fa_utils import (
+            is_flash_attn_varlen_func_available,
+        )
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        from .nemotron_packed_layout import PACKED_READ, packed_read
+
+        model_config = vllm_config.model_config
+        architecture = model_config.architecture
+        packed = packed_read(model_config.hf_config)
+        if model_config.runner_type == "generate":
+            # A pooling runner takes no logits processors.
+            name = (
+                "NemotronPackedReadValidator" if packed else "NemotronOneReadValidator"
+            )
+            model_config.logits_processors = [
+                *(model_config.logits_processors or ()),
+                f"vllm.model_executor.models.nemotron_packed_layout:{name}",
+            ]
+        if not packed:
+            # The layers run on the backend the selector chooses.
+            logger.info(
+                "%s reads each question of a request in a forward of its own "
+                "(%s is off).",
+                architecture,
+                PACKED_READ,
+            )
+            return
+        # The model gives its own FlashAttention backend, which the backend
+        # selector does not validate. Each refusal names the way around it.
+        off = f"--hf-overrides.{PACKED_READ} false serves without packed reads."
+        backend = vllm_config.attention_config.backend
+        if backend is not None and backend != AttentionBackendEnum.FLASH_ATTN:
+            raise ValueError(
+                f"{architecture} runs packed reads on FLASH_ATTN, not on "
+                f"--attention-backend {backend.name}. {off}"
+            )
+        dtype = model_config.dtype
+        if dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError(
+                f"{architecture} runs packed reads on FLASH_ATTN, which takes "
+                f"float16 and bfloat16, not {dtype}. {off}"
+            )
+        if not is_flash_attn_varlen_func_available():
+            raise ValueError(
+                f"{architecture} needs FlashAttention for packed reads, and it "
+                f"is not available on this platform. {off}"
+            )
+        logger.info(
+            "%s reads the questions of a request in one forward, the state "
+            "once (%s is on).",
+            architecture,
+            PACKED_READ,
+        )
+
     @classmethod
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
         model_config = vllm_config.model_config
         scheduler_config = vllm_config.scheduler_config
+        cls._configure_reads(vllm_config)
         # Every prompt token attends to the final question and mask, so no
         # prefix can be reused and each prompt runs in one step.
         vllm_config.cache_config.enable_prefix_caching = False

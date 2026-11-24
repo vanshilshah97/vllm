@@ -3,13 +3,17 @@
 """The NemotronForDecision prompt, built from the checkpoint's decision files."""
 
 import json
+from bisect import bisect_right
 from typing import Any
 
 import regex as re
+from jinja2 import TemplateError
+from tokenizers import Encoding
 from transformers.decision import Question as CheckpointQuestion
 from transformers.decision import label_token_ids
 
 from vllm.config import ModelConfig
+from vllm.model_executor.models.nemotron_packed_layout import packed_read
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 from vllm.tokenizers import TokenizerLike
 from vllm.transformers_utils.repo_utils import get_hf_file_bytes, get_hf_file_to_dict
@@ -49,6 +53,11 @@ class NemotronDecisionPrompt:
             raise ValueError("NemotronForDecision codes false before true")
         self.template = template.decode()
         self.tokenizer = tokenizer
+        # Only a packed read shares tokens. Without one the end of the state
+        # is not looked for, at startup or in a request.
+        self.wrapper = (
+            self._template_wrapper() if packed_read(model_config.hf_config) else None
+        )
         self.mask_token_id: int = model_config.hf_config.mask_token_id
         self.max_questions: int = config["max_questions"]
         self.max_input_tokens: int = config["max_input_tokens"]
@@ -165,6 +174,66 @@ class NemotronDecisionPrompt:
             raise ValueError("decision_template.jinja must end in its only mask token")
         return ids
 
+    def _render(self, content: str) -> str:
+        text = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": ""}],
+            chat_template=self.template,
+            decision_content=content,
+            tokenize=False,
+        )
+        assert isinstance(text, str)
+        return text
+
+    def _template_wrapper(self) -> tuple[str, str] | None:
+        """The template's text on either side of its decision JSON. A render
+        has to match this wrapper before its state is shared."""
+        content = '{"state": null, "question": "", "options": []}'
+        try:
+            text = self._render(content)
+        except (TemplateError, ValueError, TypeError, LookupError):
+            return None
+        before, found, after = text.partition(content)
+        return (before, after) if found and content not in after else None
+
+    def _sanitized_state_cut(self, ids: list[int], state_prefix: str) -> int:
+        """The number of whole tokens through the state, found in the ids
+        `token_ids` gives, which come without offsets. This needs a tokenizer
+        that decodes losslessly, as a byte-level one does."""
+        decode = self.tokenizer.decode
+        text = decode(ids)
+        if not text.startswith(state_prefix + ', "question": '):
+            return 0
+        end = len(state_prefix)
+        cut = bisect_right(range(len(ids)), end, key=lambda n: len(decode(ids[:n]))) - 1
+        if not 0 < cut < len(ids) - 1:
+            return 0
+        head = decode(ids[:cut])
+        next_head = decode(ids[: cut + 1])
+        if (
+            len(head) <= end < len(next_head)
+            and text.startswith(next_head)
+            and head + decode(ids[cut:]) == text
+        ):
+            return cut
+        return 0
+
+    @staticmethod
+    def _state_cut(encoding: Encoding, end: int) -> int:
+        """The number of whole tokens before the character at `end`."""
+        cut = encoding.char_to_token(end)
+        if cut is None or cut <= 0:
+            return 0
+        current = encoding.token_to_chars(cut)
+        previous = encoding.token_to_chars(cut - 1)
+        if (
+            current
+            and previous
+            and previous[1] <= end
+            and current[0] <= end < current[1]
+        ):
+            return cut
+        return 0
+
     def token_ids(self, state: str, question: CheckpointQuestion) -> list[int]:
         """The prompt of one question. `state` is the state as JSON text."""
         ids = self.tokenizer.apply_chat_template(
@@ -179,37 +248,59 @@ class NemotronDecisionPrompt:
 
     def batch_token_ids(
         self, state: str, questions: list[CheckpointQuestion]
-    ) -> list[list[int]]:
+    ) -> tuple[list[list[int]], int]:
         """The prompts of `questions` about one state, as `token_ids` gives
         them, tokenized together: a fast tokenizer encodes a batch in parallel.
         Text that holds a control token or a marker is left to `token_ids`,
-        which reads those as text."""
+        which reads those as text.
+
+        Also the number of whole tokens through the serialized state, which a
+        packed read shares: 0 without a `wrapper`, as with packed reads off,
+        and when the end of the state cannot be verified."""
         shared, *rests = self._contents(state, questions)
+        if len(rests) < 2:
+            return [self.token_ids(state, q) for q in questions], 0
         # The state is searched once, and each question with the end of the
         # state, where a token it ends could start.
         seam = shared[max(len(shared) - self.overlap, 0) :]
-        if (
-            len(rests) < 2
-            or self._has_control(shared)
-            or any(self._has_control(seam + rest) for rest in rests)
+        wrapper = self.wrapper
+        if self._has_control(shared) or any(
+            self._has_control(seam + rest) for rest in rests
         ):
-            return [self.token_ids(state, q) for q in questions]
+            prompts = [self.token_ids(state, q) for q in questions]
+            if wrapper is None:
+                return prompts, 0
+            # Sanitizing drops the two marker characters from the user's text.
+            state_prefix = shared.replace("\U000f0000", "").replace("\U000f0001", "")
+            cut = self._sanitized_state_cut(prompts[0], wrapper[0] + state_prefix)
+            # The token that holds the comma after the state starts every
+            # question, so prompts equal through it have the same cut.
+            through_comma = prompts[0][: cut + 1]
+            if cut and all(ids[: cut + 1] == through_comma for ids in prompts[1:]):
+                return prompts, cut
+            return prompts, 0
         texts = []
         for rest in rests:
-            text = self.tokenizer.apply_chat_template(
-                [{"role": "user", "content": ""}],
-                chat_template=self.template,
-                decision_content=shared + rest,
-                tokenize=False,
-            )
-            assert isinstance(text, str)
+            text = self._render(shared + rest)
+            if wrapper and text != wrapper[0] + shared + rest + wrapper[1]:
+                wrapper = None
             texts.append(text)
-        prompts: list[list[int]] = []
+        # The comma after the state belongs to the question, also when one
+        # token holds it and the end of the state.
+        state_end = len(wrapper[0]) + len(shared) if wrapper else None
+        prompts = []
+        cuts: list[int] = []
         start = size = 0
         for end, text in enumerate(texts, 1):
             size += len(text)
             if size >= self.BATCH_CHARS or end == len(texts):
                 batch = self.tokenizer(texts[start:end], add_special_tokens=False)
                 prompts += map(self._checked, batch["input_ids"])
+                if state_end is not None and batch.encodings:
+                    cuts += [self._state_cut(enc, state_end) for enc in batch.encodings]
                 start, size = end, 0
-        return prompts
+        if len(cuts) == len(prompts) and len(set(cuts)) == 1 and (cut := cuts[0]):
+            prefix = prompts[0][:cut]
+            if all(cut < len(ids) - 1 and ids[:cut] == prefix for ids in prompts):
+                return prompts, cut
+        return prompts, 0

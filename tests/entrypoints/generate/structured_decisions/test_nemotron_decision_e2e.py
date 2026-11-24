@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """/v1/systemone and /v1/decisions on NemotronForDecision, served from a random
 two-layer checkpoint and compared with Transformers' Ministral3 read without a
-causal mask."""
+causal mask. With packed reads on, the comparison is with Transformers reading
+the packed prompt under a dense attention mask."""
 
+import itertools
 import json
 from typing import Any
 
@@ -51,11 +53,19 @@ QUESTIONS: dict[str, dict[str, Any]] = {
         "criteria": ["calm", "irritated", "angry"],
     },
 }
+# More options than a prompt row scores (--max-logprobs, 20 by default), so in
+# a packed request this question ends its read.
+PLAN = {
+    "type": "choice",
+    "instructions": "Which plan is the customer on?",
+    "criteria": {f"plan {i}": None for i in range(21)},
+}
 # What each question's prompt lists: the option labels and their meanings.
 OPTIONS = {
     "refund": {"false": "They do not.", "true": "They want a refund."},
     "team": QUESTIONS["team"]["criteria"],
     "mood": {"0": "calm", "1": "irritated", "2": "angry"},
+    "plan": PLAN["criteria"],
 }
 
 
@@ -111,45 +121,104 @@ def build_tiny_checkpoint(path) -> None:
     (path / "decision.json").write_text(json.dumps(decision))
 
 
-def hf_probabilities(path) -> tuple[dict, dict]:
-    """Each question's option probabilities and prompt token count from
-    Transformers, read at the mask without a causal mask, and the option
-    probabilities with one."""
+def load_reference(path):
     from transformers import AutoTokenizer, Ministral3ForCausalLM
-    from transformers.models.ministral3 import modeling_ministral3 as hf
 
     tokenizer = AutoTokenizer.from_pretrained(path)
     model = Ministral3ForCausalLM.from_pretrained(
         path, dtype=torch.float32, attn_implementation="eager"
     )
-    codes = tokenizer.convert_tokens_to_ids(CODES)
+    return tokenizer, model, tokenizer.convert_tokens_to_ids(CODES)
+
+
+def prompt_ids(tokenizer, name: str) -> list[int]:
+    """The prompt of one question."""
+    options = [
+        {"code": code, "label": label, "meaning": meaning}
+        for code, (label, meaning) in zip(CODES, OPTIONS[name].items())
+    ]
+    question = PLAN if name == "plan" else QUESTIONS[name]
+    content = (
+        f'{{"state": {json.dumps(STATE)}, "question": '
+        f"{json.dumps(question['instructions'])}, "
+        f'"options": {json.dumps(options)}}}'
+    )
+    return tokenizer.apply_chat_template(
+        [{"role": "user", "content": ""}],
+        chat_template=TEMPLATE,
+        decision_content=content,
+        sanitize_control_tokens=True,
+        return_dict=False,
+    )
+
+
+def option_probabilities(logits: torch.Tensor, codes: list[int], name: str):
+    """A question's option probabilities from the logits at its mask."""
+    temperature = SCORE_TEMPERATURE if name == "mood" else 1.0
+    return (logits[codes[: len(OPTIONS[name])]] / temperature).softmax(-1)
+
+
+def hf_probabilities(path) -> tuple[dict, dict]:
+    """Each question's option probabilities and prompt token count from
+    Transformers, read at the mask without a causal mask, and the option
+    probabilities with one."""
+    from transformers.models.ministral3 import modeling_ministral3 as hf
+
+    tokenizer, model, codes = load_reference(path)
 
     def run(name: str) -> tuple[torch.Tensor, int]:
-        options = [
-            {"code": code, "label": label, "meaning": meaning}
-            for code, (label, meaning) in zip(CODES, OPTIONS[name].items())
-        ]
-        content = (
-            f'{{"state": {json.dumps(STATE)}, "question": '
-            f"{json.dumps(QUESTIONS[name]['instructions'])}, "
-            f'"options": {json.dumps(options)}}}'
-        )
-        ids = tokenizer.apply_chat_template(
-            [{"role": "user", "content": ""}],
-            chat_template=TEMPLATE,
-            decision_content=content,
-            sanitize_control_tokens=True,
-            return_dict=False,
-        )
+        ids = prompt_ids(tokenizer, name)
         with torch.inference_mode():
             logits = model(input_ids=torch.tensor([ids])).logits[0, -1]
-        temperature = SCORE_TEMPERATURE if name == "mood" else 1.0
-        return (logits[codes[: len(options)]] / temperature).softmax(-1), len(ids)
+        return option_probabilities(logits, codes, name), len(ids)
 
     causal = {name: run(name)[0] for name in QUESTIONS}
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(hf, "create_causal_mask", lambda **kwargs: None)
         return {name: run(name) for name in QUESTIONS}, causal
+
+
+def hf_packed_probabilities(path, names: list[str]) -> tuple[dict, int]:
+    """The option probabilities of the questions `names` and the token count
+    of their packed prompt: the tokens through the serialized state once, then
+    the rest of each question's prompt. Transformers reads it in one plain
+    forward with a dense attention mask, in which the shared tokens see
+    themselves and each question sees the shared tokens and itself, and with
+    each question's positions restarted after the shared tokens."""
+    from transformers.models.ministral3 import modeling_ministral3 as hf
+
+    tokenizer, model, codes = load_reference(path)
+    prompts = [prompt_ids(tokenizer, name) for name in names]
+    # The whole tokens through the state, which is the same text in each.
+    text = tokenizer.decode(prompts[0])
+    state_end = text.index(json.dumps(STATE)) + len(json.dumps(STATE))
+    encoding = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    assert encoding["input_ids"] == prompts[0]
+    shared = next(
+        i for i, (_, end) in enumerate(encoding["offset_mapping"]) if end > state_end
+    )
+    assert all(ids[:shared] == prompts[0][:shared] for ids in prompts)
+
+    rests = [ids[shared:] for ids in prompts]
+    ids = prompts[0][:shared] + list(itertools.chain.from_iterable(rests))
+    segment = torch.tensor(
+        [0] * shared + [k for k, rest in enumerate(rests, 1) for _ in rest]
+    )
+    sees = (segment[None, :] == 0) | (segment[:, None] == segment[None, :])
+    mask = torch.zeros(sees.shape).masked_fill(~sees, torch.finfo(torch.float32).min)
+    positions = torch.cat(
+        [torch.arange(shared)] + [torch.arange(shared, len(p)) for p in prompts]
+    )
+    with pytest.MonkeyPatch.context() as monkeypatch, torch.inference_mode():
+        monkeypatch.setattr(hf, "create_causal_mask", lambda **kwargs: mask[None, None])
+        logits = model(
+            input_ids=torch.tensor([ids]), position_ids=positions[None]
+        ).logits[0]
+    masks = list(itertools.accumulate(map(len, rests), initial=shared - 1))[1:]
+    return {
+        name: option_probabilities(logits[row], codes, name)
+        for name, row in zip(names, masks)
+    }, len(ids)
 
 
 @pytest.fixture(scope="module")
@@ -159,18 +228,39 @@ def checkpoint(tmp_path_factory):
     return path
 
 
+SERVER_ARGS = [
+    "--dtype",
+    "bfloat16",
+    "--served-model-name",
+    MODEL_NAME,
+    "--max-num-seqs",
+    str(STEP),
+    # Below every prompt here: the model's config raises it to max_model_len.
+    "--max-num-batched-tokens",
+    str(STEP),
+]
+
+
 @pytest.fixture(scope="module")
 def server(checkpoint):
+    with RemoteOpenAIServer(str(checkpoint), SERVER_ARGS) as remote_server:
+        yield remote_server
+
+
+@pytest.fixture(scope="module")
+def packed_server(checkpoint):
+    from vllm.v1.attention.backends.fa_utils import is_flash_attn_varlen_func_available
+
+    if not is_flash_attn_varlen_func_available():
+        pytest.skip("packed reads run on FlashAttention")
     args = [
-        "--dtype",
-        "bfloat16",
-        "--served-model-name",
-        MODEL_NAME,
-        "--max-num-seqs",
-        str(STEP),
-        # Below every prompt here: the model's config raises it to max_model_len.
-        "--max-num-batched-tokens",
-        str(STEP),
+        *SERVER_ARGS,
+        "--hf-overrides",
+        json.dumps({"packed_read": True}),
+        # A full CUDA graph replays the sequences of its capture. Asked for
+        # full graphs, the model keeps the steps with prompts out of them.
+        "--compilation-config",
+        json.dumps({"cudagraph_mode": "FULL"}),
     ]
     with RemoteOpenAIServer(str(checkpoint), args) as remote_server:
         yield remote_server
@@ -238,3 +328,84 @@ def test_raw_completion_stops_after_one_token(server):
     )
     assert response.status_code == 200, response.text
     assert response.json()["usage"]["completion_tokens"] == 1
+
+
+def test_packed_read_matches_a_dense_mask(packed_server, checkpoint):
+    """With packed reads on, the questions of a request run in one forward.
+    Each answer is the one Transformers gives for the packed prompt under a
+    dense attention mask, and not the one for the question's own prompt."""
+    plain, _ = hf_probabilities(checkpoint)
+
+    def decide(questions: dict[str, Any]) -> dict:
+        response = requests.post(
+            packed_server.url_for("v1/systemone"),
+            json={"model": MODEL_NAME, "state": STATE, "questions": questions},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def probabilities(body: dict, name: str) -> list[float]:
+        answer = body["answers"][name]["probabilities"]
+        if name == "refund":
+            answer = {key: answer[key] for key in ("no", "yes")}
+        return list(answer.values())
+
+    # One read of two questions is a step inside a captured CUDA graph. One
+    # read of three is too many tokens for one.
+    for names, in_graph in ((["refund", "team"], True), (list(QUESTIONS), False)):
+        packed, input_tokens = hf_packed_probabilities(checkpoint, names)
+        assert (input_tokens <= 2 * STEP) == in_graph
+        body = decide({name: QUESTIONS[name] for name in names})
+        assert body["usage"]["input_tokens"] == input_tokens
+        assert body["usage"]["output_tokens"] == 1
+        for name in names:
+            # Packing must matter, or the comparison proves nothing.
+            assert (plain[name][0] - packed[name]).abs().max() > 3 * ATOL, name
+            assert probabilities(body, name) == pytest.approx(
+                packed[name].tolist(), abs=ATOL
+            )
+
+    # A question with more options than a prompt row scores ends its read, so
+    # here each question is alone in a read. It keeps the layout, and the
+    # second one the answer it has in the read of three.
+    lone = {
+        name: hf_packed_probabilities(checkpoint, [name]) for name in ("plan", "refund")
+    }
+    body = decide({"plan": PLAN, "refund": QUESTIONS["refund"]})
+    assert body["usage"]["input_tokens"] == sum(n for _, n in lone.values())
+    assert body["usage"]["output_tokens"] == 2
+    for name, (expected, _) in lone.items():
+        assert probabilities(body, name) == pytest.approx(
+            expected[name].tolist(), abs=ATOL
+        )
+    torch.testing.assert_close(
+        lone["refund"][0]["refund"], packed["refund"], rtol=0, atol=1e-4
+    )
+
+    # A request with one question reads the question's own prompt.
+    body = decide({"refund": QUESTIONS["refund"]})
+    assert body["usage"]["input_tokens"] == plain["refund"][1]
+    assert probabilities(body, "refund") == pytest.approx(
+        plain["refund"][0].tolist(), abs=ATOL
+    )
+    # A raw request cannot show that its lengths add up to its prompt.
+    assert "add up to the prompt" in raw_layout_error(packed_server)
+
+
+def raw_layout_error(server) -> str:
+    """The 400 error of a raw completion that sends the layout of a packed read."""
+    response = requests.post(
+        server.url_for("v1/completions"),
+        json={
+            "model": MODEL_NAME,
+            "prompt": [1, 2, 3, 4],
+            "max_tokens": 1,
+            "vllm_xargs": {"segment_lengths": [2, 2]},
+        },
+    )
+    assert response.status_code == 400, response.text
+    return response.json()["error"]["message"]
+
+
+def test_raw_layout_needs_packed_reads(server):
+    assert "packed_read is off" in raw_layout_error(server)

@@ -7,6 +7,7 @@ Only models in READ_STRATEGIES are currently supported.
 
 import asyncio
 import hashlib
+import itertools
 import json
 import math
 import random
@@ -28,9 +29,15 @@ from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.label_reads import next_token_label_reads
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
+from vllm.exceptions import GenerationError
 from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, tokens_input
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.model_executor.models.nemotron_packed_layout import (
+    MAX_KEY_ROWS,
+    SEGMENT_LENGTHS,
+    key_rows,
+)
 from vllm.multimodal.media import (
     MEDIA_CONNECTOR_REGISTRY,
     ImageMediaIO,
@@ -1468,8 +1475,12 @@ class _SerializedState(str):
 
 class NemotronDecisionStrategy(ReadStrategy):
     """NemotronForDecision. Each question is one bidirectional forward over its
-    own prompt, read at the trailing mask token. The checkpoint owns the
-    prompt and the option codes."""
+    own prompt, read at the trailing mask token. With packed reads on (see
+    `nemotron_packed_layout`), the questions of a request share one forward:
+    the tokens their prompts start with are read once, without the questions,
+    then what is left of each question's prompt, read at its mask. A request
+    with one question is still one forward over its own prompt. The
+    checkpoint owns the prompt and the option codes."""
 
     #: The first version with `transformers.decision`.
     MIN_TRANSFORMERS = "5.23.0"
@@ -1492,6 +1503,13 @@ class NemotronDecisionStrategy(ReadStrategy):
         self.max_prompt_tokens = min(
             self.prompt.max_input_tokens, model_config.max_model_len - 1
         )
+        # A packed read scores the codes of all but its last question at
+        # prompt rows, which take at most max_logprobs token ids.
+        self.max_row_codes = (
+            model_config.get_vocab_size()
+            if model_config.max_logprobs == -1
+            else model_config.max_logprobs
+        )
 
     def limits(self) -> DecisionLimits:
         return DecisionLimits(
@@ -1508,8 +1526,70 @@ class NemotronDecisionStrategy(ReadStrategy):
         except ValueError as e:
             raise StructuredDecisionError(f"state: {e}") from e
 
-    def _prompts(self, state: str, asked: list[Any]) -> list[list[int]]:
+    def _prompts(self, state: str, asked: list[Any]) -> tuple[list[list[int]], int]:
         return self.prompt.batch_token_ids(state, asked)
+
+    def _packs(
+        self, prompts: list[list[int]], codes: Sequence[Sequence[int]], shared: int
+    ) -> list[list[int]]:
+        """The questions each engine request reads, in order: as many as fit
+        a prompt and `MAX_KEY_ROWS`, or one each when nothing is `shared`. Only
+        a read's last question can have more than `max_row_codes` options."""
+        if not shared:
+            return [[i] for i in range(len(prompts))]
+        packs: list[list[int]] = []
+        lengths: list[int] = []
+        for i, ids in enumerate(prompts):
+            rest = len(ids) - shared
+            if (
+                not packs
+                or sum(lengths) + rest > self.max_prompt_tokens
+                or key_rows([*lengths, rest]) > MAX_KEY_ROWS
+                or len(codes[packs[-1][-1]]) > self.max_row_codes
+            ):
+                packs.append([])
+                lengths = [shared]
+            packs[-1].append(i)
+            lengths.append(rest)
+        return packs
+
+    def _packed_read(
+        self,
+        pack: list[int],
+        prompts: list[list[int]],
+        codes: Sequence[Sequence[int]],
+        shared: int,
+    ) -> tuple[list[int], SamplingParams, list[int]]:
+        """One prompt for the questions of `pack`: the `shared` tokens their
+        prompts start with, then the rest of each, which ends in its mask.
+
+        Returns the token ids, the params of the read and the mask position of
+        every question but the last. The last question's mask is the prompt's
+        last token, read as the next token; the codes of the others are scored
+        at the prompt row of their mask."""
+        rests = [prompts[i][shared:] for i in pack]
+        ids = prompts[pack[0]][:shared] + list(itertools.chain.from_iterable(rests))
+        masks = list(itertools.accumulate(map(len, rests), initial=shared - 1))[1:]
+        # The scored rows end one row before the last token, which shows the
+        # engine's admission check that the layout covers the prompt. A
+        # question alone in its read scores none, so its one row is empty.
+        start = min(masks[0], len(ids) - 2)
+        scored = np.full(
+            (len(ids) - 1 - start, max([len(codes[i]) for i in pack[:-1]], default=1)),
+            -1,
+            dtype=np.int64,
+        )
+        for mask, i in zip(masks, pack[:-1]):
+            scored[mask - start, : len(codes[i])] = codes[i]
+        params = SamplingParams(
+            max_tokens=1,
+            temperature=0.0,
+            logprob_token_ids=codes[pack[-1]],
+            prompt_logprob_token_ids=scored,
+            prompt_logprob_start=start,
+            extra_args={SEGMENT_LENGTHS: [shared, *map(len, rests)]},
+        )
+        return ids, params, masks[:-1]
 
     async def read(
         self,
@@ -1536,7 +1616,7 @@ class NemotronDecisionStrategy(ReadStrategy):
             state = self.render_state(state)
         asked = [self.prompt.checkpoint_question(q) for q in questions]
         try:
-            prompts = await self._token_ids(state, asked)
+            prompts, shared = await self._token_ids(state, asked)
         except ValueError as e:
             raise StructuredDecisionError(str(e)) from e
         for q, ids in zip(asked, prompts):
@@ -1546,41 +1626,67 @@ class NemotronDecisionStrategy(ReadStrategy):
                     f"than the {self.max_prompt_tokens} that max_model_len and the "
                     "checkpoint's max_input_tokens allow; nothing is truncated"
                 )
+        codes = [self.prompt.codes[q.type][: len(q.options)] for q in asked]
+        packs = self._packs(prompts, codes, shared)
+        inputs: list[list[int]] = []
+        params: list[SamplingParams] = []
+        row_masks: list[list[int]] = []
+        for pack in packs:
+            if shared:
+                # Alone in its read, a question keeps the layout: its answer
+                # does not depend on how the questions group.
+                ids, sampling, masks = self._packed_read(pack, prompts, codes, shared)
+            else:
+                ids, masks = prompts[pack[0]], []
+                sampling = SamplingParams(
+                    max_tokens=1, temperature=0.0, logprob_token_ids=codes[pack[0]]
+                )
+            inputs.append(ids)
+            params.append(sampling)
+            row_masks.append(masks)
         label_reads = await next_token_label_reads(
             self.context.engine_client,
-            [tokens_input(ids) for ids in prompts],
-            [
-                SamplingParams(
-                    max_tokens=1,
-                    temperature=0.0,
-                    logprob_token_ids=self.prompt.codes[q.type][: len(q.options)],
-                )
-                for q in asked
-            ],
+            [tokens_input(ids) for ids in inputs],
+            params,
             request_id,
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
         )
         reads = []
-        for question, q, ids, read in zip(questions, asked, prompts, label_reads):
-            temperature = self.prompt.temperature.get(q.type, 1.0)
-            probs = label_softmax([lp / temperature for lp in read.logprobs])
-            if question.type.name == "noul":
-                # The prompt lists false before true; a noul answers yes, no.
-                probs.reverse()
-            reads.append(
-                QuestionRead(
-                    probs=probs,
-                    # As in transformers.decision, a read is the softmax of the
-                    # option scores. The rest of the vocabulary is not part of
-                    # it, so confidence is the chosen option's probability.
-                    label_mass=1.0,
-                    argmax_is_label=True,
-                    input_tokens=len(ids),
-                    output_tokens=len(read.result.outputs[0].token_ids),
+        for pack, ids, sampling, masks, read in zip(
+            packs, inputs, params, row_masks, label_reads
+        ):
+            output_tokens = len(read.result.outputs[0].token_ids)
+            scores = read.result.prompt_token_id_logprobs
+            if masks and scores is None:
+                raise GenerationError("A packed read returned no prompt row scores")
+            for k, i in enumerate(pack):
+                if k < len(masks):
+                    assert scores is not None and sampling.prompt_logprob_start
+                    row = masks[k] - sampling.prompt_logprob_start
+                    logprobs = scores[row, : len(codes[i])].tolist()
+                else:
+                    logprobs = read.logprobs
+                temperature = self.prompt.temperature.get(asked[i].type, 1.0)
+                probs = label_softmax([lp / temperature for lp in logprobs])
+                if questions[i].type.name == "noul":
+                    # The prompt lists false before true; a noul answers yes, no.
+                    probs.reverse()
+                reads.append(
+                    QuestionRead(
+                        probs=probs,
+                        # As in transformers.decision, a read is the softmax of
+                        # the option scores. The rest of the vocabulary is not
+                        # part of it, so confidence is the chosen option's
+                        # probability.
+                        label_mass=1.0,
+                        argmax_is_label=True,
+                        # Usage sits on the first question of a read.
+                        input_tokens=len(ids) if k == 0 else 0,
+                        output_tokens=output_tokens if k == 0 else 0,
+                    )
                 )
-            )
         return reads
 
 

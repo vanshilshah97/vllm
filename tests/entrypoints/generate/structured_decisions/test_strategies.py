@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import itertools
 import json
 import logging
 import math
@@ -69,6 +70,12 @@ from vllm.entrypoints.serve.exception_handling.register import (
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.inputs import mm_input
 from vllm.logprobs import Logprob
+from vllm.model_executor.models.nemotron_packed_layout import (
+    PACKED_READ,
+    SEGMENT_LENGTHS,
+    NemotronPackedReadValidator,
+    key_rows,
+)
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.multimodal.media import MediaConnector, MediaWithBytes
 from vllm.outputs import (
@@ -79,7 +86,7 @@ from vllm.outputs import (
 )
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
+from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 
 TRACE_HEADERS = {
     "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
@@ -1608,8 +1615,14 @@ def write_nemotron_decision_config(path, **changes):
     (path / "decision.json").write_text(json.dumps(config | changes))
 
 
+packed = pytest.mark.parametrize(
+    "nemotron", [{PACKED_READ: True}], indirect=True, ids=["packed"]
+)
+"""The test runs on a server with packed reads on."""
+
+
 @pytest.fixture
-def nemotron(engine_and_renderer, tmp_path):
+def nemotron(engine_and_renderer, tmp_path, request):
     engine, online_renderer = engine_and_renderer
     tokenizer = online_renderer.renderer.get_tokenizer()
     # A checkpoint directory with its config and the two decision files.
@@ -1620,33 +1633,64 @@ def nemotron(engine_and_renderer, tmp_path):
     ).save_pretrained(tmp_path)
     (tmp_path / "decision_template.jinja").write_text(NEMOTRON_TEMPLATE)
     write_nemotron_decision_config(tmp_path)
-    engine.model_config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
+    # The --hf-overrides of the server. Without a parameter there are none,
+    # and the checkpoint does not declare packed reads.
+    engine.model_config = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        hf_overrides=getattr(request, "param", {}),
+    )
 
-    async def generate(prompt, params, request_id, **kwargs):
-        text = tokenizer.decode(prompt["prompt_token_ids"])
+    def answer(ids, num_codes):
+        """The model's reply to the question of a prompt: the logprob of each
+        option's code, and which option it picks."""
+        text = tokenizer.decode(ids)
         question = text.split('"question": ', 1)[1].split(', "options": ', 1)[0]
-        codes = params.logprob_token_ids
         # A question without listed probabilities gets a uniform answer.
-        probs = NEMOTRON_PROBS.get(question) or [1 / len(codes)] * len(codes)
+        probs = NEMOTRON_PROBS.get(question) or [1 / num_codes] * num_codes
         temperature = NEMOTRON_SCORE_TEMPERATURE if '"label": "0"' in text else 1.0
         # The codes hold a tenth of the vocabulary's probability.
         logprobs = [temperature * math.log(p) + math.log(0.1) for p in probs]
+        return logprobs, probs.index(max(probs))
+
+    async def generate(prompt, params, request_id, **kwargs):
+        ids = prompt["prompt_token_ids"]
+        last, scores = ids, None
+        if lengths := (params.extra_args or {}).get(SEGMENT_LENGTHS):
+            # A packed read. Admission checks its layout, and its scored rows
+            # against the prompt.
+            NemotronPackedReadValidator.validate_params(params)
+            scored = params.prompt_logprob_token_ids
+            assert len(scored) == len(ids) - 1 - params.prompt_logprob_start
+            # The engine lets each question see the shared tokens and itself,
+            # and scores all but the last at the prompt row of their mask.
+            ends = list(itertools.accumulate(lengths))
+            scores = np.full(scored.shape, -np.inf, dtype=np.float32)
+            for begin, end in zip(ends, ends[1:-1]):
+                row = end - 1 - params.prompt_logprob_start
+                num_codes = int((scored[row] >= 0).sum())
+                logprobs, _ = answer(ids[: lengths[0]] + ids[begin:end], num_codes)
+                scores[row, :num_codes] = logprobs
+            last = ids[: lengths[0]] + ids[ends[-2] :]
+        codes = params.logprob_token_ids
+        logprobs, pick = answer(last, len(codes))
         yield RequestOutput(
             request_id=request_id,
             prompt=None,
-            prompt_token_ids=prompt["prompt_token_ids"],
+            prompt_token_ids=ids,
             prompt_logprobs=None,
             outputs=[
                 CompletionOutput(
                     index=0,
                     text="",
-                    token_ids=[codes[probs.index(max(probs))]],
+                    token_ids=[codes[pick]],
                     cumulative_logprob=None,
                     logprobs=[{code: Logprob(lp) for code, lp in zip(codes, logprobs)}],
                     finish_reason="length",
                 )
             ],
             finished=True,
+            prompt_token_id_logprobs=scores,
         )
 
     engine.generate.side_effect = generate
@@ -1915,9 +1959,10 @@ def test_nemotron_batch_keeps_control_tokens_as_text(nemotron, state, instructio
         "b": {"type": "noul", "instructions": instructions},
     }
     state, asked = nemotron_asked(nemotron, state, questions)
-    assert prompt.batch_token_ids(state, asked) == [
-        prompt.token_ids(state, question) for question in asked
-    ]
+    assert prompt.batch_token_ids(state, asked) == (
+        [prompt.token_ids(state, question) for question in asked],
+        0,
+    )
 
 
 @pytest.mark.parametrize(
@@ -1937,9 +1982,10 @@ def test_nemotron_batch_finds_a_control_token_across_the_state_end(
         "b": {"type": "noul", "instructions": "Is it urgent?"},
     }
     state, asked = nemotron_asked(nemotron, state, questions)
-    assert prompt.batch_token_ids(state, asked) == [
-        prompt.token_ids(state, question) for question in asked
-    ]
+    assert prompt.batch_token_ids(state, asked) == (
+        [prompt.token_ids(state, question) for question in asked],
+        0,
+    )
 
 
 def test_nemotron_batch_takes_a_bounded_amount_of_text_per_call(nemotron, monkeypatch):
@@ -1952,11 +1998,11 @@ def test_nemotron_batch_takes_a_bounded_amount_of_text_per_call(nemotron, monkey
     prompts = [prompt.token_ids(state, question) for question in asked]
     tokenizer = MagicMock(wraps=prompt.tokenizer)
     monkeypatch.setattr(prompt, "tokenizer", tokenizer)
-    assert prompt.batch_token_ids(state, asked) == prompts
+    assert prompt.batch_token_ids(state, asked) == (prompts, 0)
     # The first two prompts fill a call, which leaves the third to another.
     first = len(nemotron.tokenizer.decode(prompts[0]))
     monkeypatch.setattr(prompt, "BATCH_CHARS", first + 1)
-    assert prompt.batch_token_ids(state, asked) == prompts
+    assert prompt.batch_token_ids(state, asked) == (prompts, 0)
     assert [len(call.args[0]) for call in tokenizer.call_args_list] == [3, 2, 1]
     # The template writes the special tokens; the tokenizer adds none.
     assert all(
@@ -2041,3 +2087,427 @@ def test_nemotron_decisions_are_off_on_older_transformers(nemotron, monkeypatch)
     )
     assert strategy is None
     assert state.openai_serving_decisions is None
+
+
+def nemotron_question_prompts(ids, params):
+    """The prompt of each question of a packed read: the shared tokens, then
+    the question's own."""
+    shared, *rests = params.extra_args[SEGMENT_LENGTHS]
+    ends = list(itertools.accumulate(rests, initial=shared))
+    return [ids[:shared] + ids[begin:end] for begin, end in zip(ends, ends[1:])]
+
+
+def nemotron_state_boundary(tokenizer, state, prompt):
+    """The number of whole tokens through the serialized state of a prompt."""
+    text = tokenizer.decode(prompt)
+    content = '{"state": ' + json.dumps(state, ensure_ascii=False)
+    end = text.index(content) + len(content)
+    encoding = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    assert encoding["input_ids"] == prompt
+    return next(
+        i for i, (_, stop) in enumerate(encoding["offset_mapping"]) if stop > end
+    )
+
+
+async def nemotron_one_by_one(nemotron, state, questions):
+    """Each question in a request of its own, which reads the question's own
+    prompt, also with packed reads on: the prompts and the answers."""
+    prompts: list[list[int]] = []
+    answers: dict[str, Any] = {}
+    for name, question in questions.items():
+        response = await nemotron.systemone.create_decision(
+            StructuredDecisionRequest(
+                model=nemotron.model, state=state, questions={name: question}
+            )
+        )
+        assert isinstance(response, StructuredDecisionResponse)
+        (ids,), (params,) = nemotron_reads(nemotron)
+        assert params.extra_args is None and params.prompt_logprob_token_ids is None
+        assert response.usage.input_tokens == len(ids)
+        prompts.append(ids)
+        answers |= response.answers
+    return prompts, answers
+
+
+def nemotron_same_answers(response, plain):
+    """The fake model answers a question from the shared tokens and the
+    question alone, so a packed read gives the answers of one read each."""
+    assert response.answers.keys() == plain.keys()
+    for name, answer in plain.items():
+        assert response.answers[name].keys() == answer.keys()
+        for key, value in answer.items():
+            assert response.answers[name][key] == pytest.approx(value)
+    assert all(
+        d.label_mass == 1.0 and d.argmax_is_label for d in response.diagnostics.values()
+    )
+
+
+@packed
+@pytest.mark.asyncio
+async def test_nemotron_packed_read_asks_the_questions_in_one_request(
+    nemotron, monkeypatch
+):
+    tokenizer = nemotron.tokenizer
+    state = 'He said "my card was charged twice" (é).'
+
+    async def decide(*names):
+        response = await nemotron.systemone.create_decision(
+            StructuredDecisionRequest(
+                model=nemotron.model,
+                state=state,
+                questions={name: NEMOTRON_QUESTIONS[name] for name in names},
+            )
+        )
+        assert isinstance(response, StructuredDecisionResponse)
+        (ids,), (params,) = nemotron_reads(nemotron)
+        return response, ids, params
+
+    prompts, plain = await nemotron_one_by_one(nemotron, state, NEMOTRON_QUESTIONS)
+    packed_response, ids, params = await decide("team", "urgent", "tone")
+
+    shared, *rests = params.extra_args[SEGMENT_LENGTHS]
+    common = common_prefix_len(prompts)
+    assert tokenizer.decode(prompts[0][:common]).endswith('"question": "')
+    assert shared == nemotron_state_boundary(tokenizer, state, prompts[0]) < common
+    # The final quote of this JSON string and the comma occupy one token.
+    assert '",' in tokenizer.decode(prompts[0][shared : shared + 1])
+    assert ids == prompts[0][:shared] + [t for p in prompts for t in p[shared:]]
+    assert rests == [len(p) - shared for p in prompts]
+
+    # The last question's mask ends the prompt and is read as the next token;
+    # the codes of the others are scored at the prompt row of their mask.
+    mask = nemotron.engine.model_config.hf_config.mask_token_id
+    masks = [i for i, token_id in enumerate(ids) if token_id == mask]
+    assert masks == [shared + sum(rests[: k + 1]) - 1 for k in range(3)]
+    codes = tokenizer.convert_tokens_to_ids(["A", "B", "C"])
+    assert (params.max_tokens, params.logprob_token_ids) == (1, codes)
+    assert (params.prompt_logprob_start, params.prompt_logprobs) == (masks[0], None)
+    scored = params.prompt_logprob_token_ids
+    assert scored.shape == (masks[2] - masks[0], 3)
+    rows = [0, masks[1] - masks[0]]
+    assert scored[rows].tolist() == [codes, [*codes[:2], -1]]
+    assert (np.delete(scored, rows, axis=0) == -1).all()
+
+    assert plain["team"]["probabilities"] == pytest.approx(
+        {"billing": 0.2, "shipping": 0.5, "x": 0.3}
+    )
+    assert plain["urgent"]["probabilities"] == pytest.approx({"yes": 0.75, "no": 0.25})
+    assert plain["tone"]["score"] == pytest.approx(1.2)
+    nemotron_same_answers(packed_response, plain)
+    # One engine request: its prompt and its one sampled token.
+    usage = packed_response.usage
+    assert (usage.input_tokens, usage.output_tokens) == (len(ids), 1)
+    assert len(ids) < sum(map(len, prompts))
+
+    # /v1/decisions sends the same read.
+    answers = await nemotron.decisions.create_decisions(
+        DecisionRequest(model=nemotron.model, input=state, questions=NEMOTRON_DECISIONS)
+    )
+    assert not isinstance(answers, ErrorResponse)
+    assert nemotron_reads(nemotron)[0] == [ids]
+    assert answers.usage.input_tokens == len(ids)
+
+    # A prompt row and the next token are read alike: here the score is read
+    # at a prompt row and the noul as the next token.
+    packed_response, _, reordered = await decide("tone", "team", "urgent")
+    assert reordered.logprob_token_ids == codes[:2]
+    scored = reordered.prompt_logprob_token_ids
+    assert scored[(scored >= 0).any(axis=1)].tolist() == [codes, codes]
+    nemotron_same_answers(packed_response, plain)
+
+    # Prompts tokenized in two calls give the same read.
+    first = len(tokenizer.decode(prompts[0]))
+    monkeypatch.setattr(nemotron.strategy.prompt, "BATCH_CHARS", first + 1)
+    _, again, _ = await decide("team", "urgent", "tone")
+    assert again == ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "nemotron", [{}, {PACKED_READ: False}], indirect=True, ids=["absent", "false"]
+)
+async def test_nemotron_reads_each_question_alone_without_packed_reads(
+    nemotron, monkeypatch
+):
+    """With packed reads off, as they are for a checkpoint that does not
+    declare them, a request sends the engine what one request per question
+    sends, and the end of the state is not looked for."""
+    codes = nemotron.tokenizer.convert_tokens_to_ids(["A", "B", "C"])
+    prompt = nemotron.strategy.prompt
+    assert prompt.wrapper is None
+
+    def startup_search(self):
+        raise AssertionError("the end of the state was looked for at startup")
+
+    # A second prompt object, as a server builds one when it starts.
+    monkeypatch.setattr(type(prompt), "_template_wrapper", startup_search)
+    built = type(prompt)(nemotron.engine.model_config, nemotron.tokenizer)
+    assert built.wrapper is None
+    searches = []
+
+    def search(*args):
+        searches.append(args)
+        return 0
+
+    monkeypatch.setattr(prompt, "_sanitized_state_cut", search)
+    monkeypatch.setattr(prompt, "_state_cut", search)
+    # A state whose prompts are tokenized in one call, and one with control
+    # tokens. Packed reads share the tokens of both.
+    for state in ('He said "my card was charged twice" (é).', NEMOTRON_INJECTED):
+        prompts, plain = await nemotron_one_by_one(nemotron, state, NEMOTRON_QUESTIONS)
+        response = await nemotron.systemone.create_decision(
+            StructuredDecisionRequest(
+                model=nemotron.model, state=state, questions=NEMOTRON_QUESTIONS
+            )
+        )
+        assert isinstance(response, StructuredDecisionResponse)
+        ids, params = nemotron_reads(nemotron)
+        assert ids == prompts
+        # Each question's codes are read as the next token of its own prompt,
+        # with no layout and no prompt row to score.
+        assert params == [
+            SamplingParams(max_tokens=1, temperature=0.0, logprob_token_ids=options)
+            for options in (codes, codes[:2], codes)
+        ]
+        assert all(
+            p.extra_args is None and p.prompt_logprob_token_ids is None for p in params
+        )
+        nemotron_same_answers(response, plain)
+        assert response.usage.input_tokens == sum(map(len, prompts))
+        assert response.usage.output_tokens == len(prompts)
+
+        answers = await nemotron.decisions.create_decisions(
+            DecisionRequest(
+                model=nemotron.model, input=state, questions=NEMOTRON_DECISIONS
+            )
+        )
+        assert not isinstance(answers, ErrorResponse)
+        assert nemotron_reads(nemotron)[0] == prompts
+        assert answers.usage.input_tokens == sum(map(len, prompts))
+    assert not searches
+
+
+@packed
+@pytest.mark.asyncio
+async def test_nemotron_packed_boundary_is_independent_of_the_questions(nemotron):
+    state = {"question": "billing or shipping?", "message": "Facturé deux fois."}
+    questions = {
+        "today": {"type": "noul", "instructions": "Is it urgent? " * 8 + "Today?"},
+        "later": {"type": "noul", "instructions": "Is it urgent? " * 8 + "Later?"},
+        "tone": NEMOTRON_QUESTIONS["tone"],
+    }
+    prompts, plain = await nemotron_one_by_one(nemotron, state, questions)
+    shared = nemotron_state_boundary(nemotron.tokenizer, state, prompts[0])
+    assert shared < common_prefix_len(prompts) < common_prefix_len(prompts[:2])
+    for count in (2, 3):
+        subset = dict(list(questions.items())[:count])
+        response = await nemotron.systemone.create_decision(
+            StructuredDecisionRequest(
+                model=nemotron.model, state=state, questions=subset
+            )
+        )
+        assert isinstance(response, StructuredDecisionResponse)
+        (ids,), (params,) = nemotron_reads(nemotron)
+        assert params.extra_args[SEGMENT_LENGTHS][0] == shared
+        assert nemotron_question_prompts(ids, params) == prompts[:count]
+        nemotron_same_answers(response, {name: plain[name] for name in subset})
+
+
+@packed
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "instructions"),
+    [
+        (NEMOTRON_INJECTED, "Is it urgent?"),
+        ("charged twice", NEMOTRON_INJECTED),
+        ("A marker \U000f0000 and its end \U000f0001.", "Is it urgent?"),
+    ],
+    ids=["state token", "question token", "state marker"],
+)
+async def test_nemotron_packed_read_shares_only_the_sanitized_state(
+    nemotron, state, instructions
+):
+    """With a control token or a marker in the request, the questions keep the
+    prompts they have alone, and the shared tokens end with the state."""
+    tokenizer = nemotron.tokenizer
+    questions = {
+        "a": {"type": "noul", "instructions": instructions},
+        "b": {"type": "noul", "instructions": "Is it late?"},
+    }
+    prompts, _ = await nemotron_one_by_one(nemotron, state, questions)
+    response = await nemotron.systemone.create_decision(
+        StructuredDecisionRequest(
+            model=nemotron.model, state=state, questions=questions
+        )
+    )
+    assert isinstance(response, StructuredDecisionResponse)
+    (ids,), (params,) = nemotron_reads(nemotron)
+    assert nemotron_question_prompts(ids, params) == prompts
+    shared = params.extra_args[SEGMENT_LENGTHS][0]
+    assert shared > 0
+    for prompt in prompts:
+        text = tokenizer.decode(prompt)
+        body = '<|im_start|>user\n{"state": '
+        _, end = json.JSONDecoder().raw_decode(text, text.index(body) + len(body))
+        assert text[end:].startswith(', "question": ')
+        head = tokenizer.decode(prompt[:shared])
+        with_next = tokenizer.decode(prompt[: shared + 1])
+        assert text.startswith(head) and text.startswith(with_next)
+        assert len(head) <= end < len(with_next)
+
+
+@packed
+@pytest.mark.asyncio
+async def test_nemotron_packed_reads_fit_a_prompt_and_the_scored_rows(
+    nemotron, tmp_path, monkeypatch
+):
+    engine = nemotron.engine
+    state = 'He said "my card was charged twice" (é).'
+    request = StructuredDecisionRequest(
+        model=nemotron.model, state=state, questions=NEMOTRON_QUESTIONS
+    )
+    prompts, _ = await nemotron_one_by_one(nemotron, state, NEMOTRON_QUESTIONS)
+    shared = nemotron_state_boundary(nemotron.tokenizer, state, prompts[0])
+    two = shared + sum(len(p) - shared for p in prompts[:2])
+
+    def systemone():
+        # A strategy reads the limits and the template when it is built.
+        return serving(engine, NemotronDecisionStrategy(nemotron.strategy.context))
+
+    # A read is a prompt: the checkpoint's input limit holds the first two
+    # questions and not the third.
+    write_nemotron_decision_config(tmp_path, max_input_tokens=two)
+    await systemone().create_decision(request)
+    reads, params = nemotron_reads(nemotron)
+    assert [len(ids) for ids in reads] == [two, len(prompts[2])]
+    # The question left alone keeps the layout, so its answer does not depend
+    # on which questions share its read. It scores no prompt row: the one row
+    # it sends is empty.
+    assert reads[1] == prompts[2]
+    assert [p.extra_args[SEGMENT_LENGTHS][0] for p in params] == [shared, shared]
+    assert params[1].extra_args[SEGMENT_LENGTHS][1:] == [len(prompts[2]) - shared]
+    assert params[1].prompt_logprob_token_ids.tolist() == [[-1]]
+    write_nemotron_decision_config(tmp_path)
+    # So does max_model_len: the read samples one token after the prompt.
+    engine.model_config.max_model_len = two + 1
+    await systemone().create_decision(request)
+    assert [len(ids) for ids in nemotron_reads(nemotron)[0]] == [two, len(prompts[2])]
+    engine.model_config.max_model_len = 2048
+    # And so do the key rows a read gathers: as many as the first two
+    # questions take leave the third to another read.
+    with monkeypatch.context() as limit:
+        limit.setattr(
+            "vllm.entrypoints.openai.decisions.strategies.MAX_KEY_ROWS",
+            key_rows(params[0].extra_args[SEGMENT_LENGTHS]),
+        )
+        await systemone().create_decision(request)
+    assert [len(ids) for ids in nemotron_reads(nemotron)[0]] == [two, len(prompts[2])]
+
+    # A scored row takes at most max_logprobs codes, the next token more: a
+    # question with more options is the last one of its read.
+    assert engine.model_config.max_logprobs == 20
+    many = {"type": "choice", "criteria": {str(i): None for i in range(21)}}
+    noul = {"type": "noul", "instructions": "Is it urgent?"}
+
+    async def reads_of(**questions):
+        response = await systemone().create_decision(
+            StructuredDecisionRequest(
+                model=nemotron.model, state="", questions=questions
+            )
+        )
+        assert isinstance(response, StructuredDecisionResponse)
+        return nemotron_reads(nemotron)[1]
+
+    def num_codes(params):
+        return [len(p.logprob_token_ids) for p in params]
+
+    assert num_codes(await reads_of(a=noul, b=many)) == [21]
+    assert num_codes(await reads_of(a=many, b=noul)) == [21, 2]
+    assert num_codes(await reads_of(a=many, b=noul, c=noul)) == [21, 2]
+
+    # A template without a header leaves few shared tokens, which are shared.
+    other = {"type": "noul", "instructions": "Why?"}
+    (tmp_path / "decision_template.jinja").write_text(
+        "{{- decision_content -}}{{- '<|fim_middle|>' -}}"
+    )
+    (short,) = await reads_of(a=noul, b=other)
+    assert 0 < short.extra_args[SEGMENT_LENGTHS][0] < 16
+
+
+@packed
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{{- decision_content -}}{{- decision_content -}}",
+        """{{- decision_content | replace('"state": ', '"state":  ') -}}""",
+    ],
+    ids=["duplicated-content", "rewritten-content"],
+)
+async def test_nemotron_uncertain_boundary_reads_full_prompts(
+    nemotron, tmp_path, content
+):
+    """A template that does not wrap the decision JSON once and unchanged
+    gives no verifiable end of the state, so each question is one read."""
+    (tmp_path / "decision_template.jinja").write_text(
+        NEMOTRON_TEMPLATE.replace("{{- decision_content -}}", content)
+    )
+    nemotron.systemone = serving(
+        nemotron.engine, NemotronDecisionStrategy(nemotron.strategy.context)
+    )
+    state = "Charged twice."
+    questions = two_choice_questions()
+    prompts, _ = await nemotron_one_by_one(nemotron, state, questions)
+    response = await nemotron.systemone.create_decision(
+        StructuredDecisionRequest(
+            model=nemotron.model, state=state, questions=questions
+        )
+    )
+    assert isinstance(response, StructuredDecisionResponse)
+    ids, params = nemotron_reads(nemotron)
+    assert ids == prompts
+    assert all(
+        p.extra_args is None and p.prompt_logprob_token_ids is None for p in params
+    )
+
+
+@packed
+@pytest.mark.asyncio
+async def test_nemotron_split_request_answers_each_question(nemotron, tmp_path):
+    """A question of a later read is read with its own codes, temperature and
+    yes/no order, not those of the question at its place in the request."""
+    state = 'He said "my card was charged twice" (é).'
+    questions = {
+        "double": {
+            "type": "noul",
+            "instructions": "Does the message say the card was charged more than once?",
+        },
+        "tone": NEMOTRON_QUESTIONS["tone"],
+        "urgent": NEMOTRON_QUESTIONS["urgent"],
+    }
+    prompts, plain = await nemotron_one_by_one(nemotron, state, questions)
+    shared = nemotron_state_boundary(nemotron.tokenizer, state, prompts[0])
+    rests = [len(p) - shared for p in prompts]
+    assert shared > 0 and rests[0] > rests[2]
+    # An input limit that holds the first question and not the second with it.
+    write_nemotron_decision_config(
+        tmp_path, max_input_tokens=shared + rests[0] + rests[1] - 1
+    )
+    systemone = serving(
+        nemotron.engine, NemotronDecisionStrategy(nemotron.strategy.context)
+    )
+    response = await systemone.create_decision(
+        StructuredDecisionRequest(
+            model=nemotron.model, state=state, questions=questions
+        )
+    )
+    assert isinstance(response, StructuredDecisionResponse)
+    reads, params = nemotron_reads(nemotron)
+    assert [p.extra_args[SEGMENT_LENGTHS] for p in params] == [
+        [shared, rests[0]],
+        [shared, rests[1], rests[2]],
+    ]
+    nemotron_same_answers(response, plain)
+    # Two engine requests: their prompts and one sampled token each.
+    assert response.usage.input_tokens == sum(map(len, reads))
+    assert response.usage.output_tokens == 2
