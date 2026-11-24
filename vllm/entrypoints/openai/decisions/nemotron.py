@@ -5,6 +5,7 @@
 import json
 from typing import Any
 
+import regex as re
 from transformers.decision import Question as CheckpointQuestion
 from transformers.decision import label_token_ids
 
@@ -31,6 +32,9 @@ class NemotronDecisionPrompt:
         "false": "No, the condition does not hold.",
         "true": "Yes, the condition holds.",
     }
+    #: A tokenizer call holds the encodings of all its prompts at once, so a
+    #: call ends with the prompt that takes it past this much text.
+    BATCH_CHARS = 1 << 20
 
     def __init__(self, model_config: ModelConfig, tokenizer: TokenizerLike):
         model, revision = model_config.model, model_config.revision
@@ -58,6 +62,15 @@ class NemotronDecisionPrompt:
             kind: label_token_ids(tokenizer, tuple(labels))
             for kind, labels in self.labels.items()
         }
+        # What `sanitize_control_tokens` changes in the user's text: it reads a
+        # control token, which is an added token, as text, and it drops the
+        # private-use characters that mark such a token. The two patterns stay
+        # apart: as one pattern the search is far slower.
+        added = list(tokenizer.get_added_vocab())
+        self.controls = re.compile("|".join(map(re.escape, added)) or "(?!)")
+        self.markers = re.compile("[\U000f0000-\U000ffffd]")
+        # As much of a text as an added token that ends in the next text takes.
+        self.overlap = max(map(len, added), default=1) - 1
 
     @staticmethod
     def from_decisions(question: Question) -> tuple[str, Any]:
@@ -127,26 +140,76 @@ class NemotronDecisionPrompt:
             question.id, kind, instructions, options, labels[: len(options)], meanings
         )
 
+    @staticmethod
+    def _contents(state: str, questions: list[CheckpointQuestion]) -> list[str]:
+        """What every question's content starts with, then the rest of each."""
+        rests = []
+        for question in questions:
+            options = [
+                {"code": code, "label": option, "meaning": meaning}
+                for code, option, meaning in zip(
+                    question.labels, question.options, question.descriptions
+                )
+            ]
+            rests.append(
+                f', "question": {_dumps(question.instructions)}, '
+                f'"options": {_dumps(options)}}}'
+            )
+        return [f'{{"state": {state}', *rests]
+
+    def _has_control(self, text: str) -> bool:
+        return bool(self.controls.search(text) or self.markers.search(text))
+
+    def _checked(self, ids: list[int]) -> list[int]:
+        if ids[-1:] != [self.mask_token_id] or ids.count(self.mask_token_id) != 1:
+            raise ValueError("decision_template.jinja must end in its only mask token")
+        return ids
+
     def token_ids(self, state: str, question: CheckpointQuestion) -> list[int]:
         """The prompt of one question. `state` is the state as JSON text."""
-        options = [
-            {"code": code, "label": option, "meaning": meaning}
-            for code, option, meaning in zip(
-                question.labels, question.options, question.descriptions
-            )
-        ]
-        content = (
-            f'{{"state": {state}, "question": {_dumps(question.instructions)}, '
-            f'"options": {_dumps(options)}}}'
-        )
         ids = self.tokenizer.apply_chat_template(
             [{"role": "user", "content": ""}],
             chat_template=self.template,
-            decision_content=content,
+            decision_content="".join(self._contents(state, [question])),
             sanitize_control_tokens=True,
             return_dict=False,
         )
         assert isinstance(ids, list)
-        if ids[-1:] != [self.mask_token_id] or ids.count(self.mask_token_id) != 1:
-            raise ValueError("decision_template.jinja must end in its only mask token")
-        return ids
+        return self._checked(ids)
+
+    def batch_token_ids(
+        self, state: str, questions: list[CheckpointQuestion]
+    ) -> list[list[int]]:
+        """The prompts of `questions` about one state, as `token_ids` gives
+        them, tokenized together: a fast tokenizer encodes a batch in parallel.
+        Text that holds a control token or a marker is left to `token_ids`,
+        which reads those as text."""
+        shared, *rests = self._contents(state, questions)
+        # The state is searched once, and each question with the end of the
+        # state, where a token it ends could start.
+        seam = shared[max(len(shared) - self.overlap, 0) :]
+        if (
+            len(rests) < 2
+            or self._has_control(shared)
+            or any(self._has_control(seam + rest) for rest in rests)
+        ):
+            return [self.token_ids(state, q) for q in questions]
+        texts = []
+        for rest in rests:
+            text = self.tokenizer.apply_chat_template(
+                [{"role": "user", "content": ""}],
+                chat_template=self.template,
+                decision_content=shared + rest,
+                tokenize=False,
+            )
+            assert isinstance(text, str)
+            texts.append(text)
+        prompts: list[list[int]] = []
+        start = size = 0
+        for end, text in enumerate(texts, 1):
+            size += len(text)
+            if size >= self.BATCH_CHARS or end == len(texts):
+                batch = self.tokenizer(texts[start:end], add_special_tokens=False)
+                prompts += map(self._checked, batch["input_ids"])
+                start, size = end, 0
+        return prompts

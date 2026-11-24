@@ -1509,7 +1509,7 @@ class NemotronDecisionStrategy(ReadStrategy):
             raise StructuredDecisionError(f"state: {e}") from e
 
     def _prompts(self, state: str, asked: list[Any]) -> list[list[int]]:
-        return [self.prompt.token_ids(state, q) for q in asked]
+        return self.prompt.batch_token_ids(state, asked)
 
     async def read(
         self,
