@@ -19,6 +19,8 @@ from typing import Any, ClassVar, TypeVar
 
 import numpy as np
 import torch
+import transformers
+from packaging.version import Version
 from PIL import Image
 
 import vllm.envs as envs
@@ -45,6 +47,7 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
+from vllm.utils.async_utils import make_async
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
@@ -1457,6 +1460,130 @@ class D3Strategy(ReadStrategy):
         return reads
 
 
+class _SerializedState(str):
+    """A state `NemotronDecisionStrategy.render_state` has serialized."""
+
+    __slots__ = ()
+
+
+class NemotronDecisionStrategy(ReadStrategy):
+    """NemotronForDecision. Each question is one bidirectional forward over its
+    own prompt, read at the trailing mask token. The checkpoint owns the
+    prompt and the option codes."""
+
+    #: The first version with `transformers.decision`.
+    MIN_TRANSFORMERS = "5.23.0"
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        if Version(transformers.__version__) < Version(self.MIN_TRANSFORMERS):
+            raise ValueError(
+                "NemotronForDecision decisions need transformers>="
+                f"{self.MIN_TRANSFORMERS}, but got {transformers.__version__}"
+            )
+        from .nemotron import NemotronDecisionPrompt
+
+        model_config = context.engine_client.model_config
+        renderer = context.online_renderer.renderer
+        self.prompt = NemotronDecisionPrompt(model_config, renderer.get_tokenizer())
+        # The renderer's pool has a tokenizer copy for each of its threads.
+        self._token_ids = make_async(self._prompts, executor=renderer._executor)
+        # The read samples one token, so the prompt must leave room for it.
+        self.max_prompt_tokens = min(
+            self.prompt.max_input_tokens, model_config.max_model_len - 1
+        )
+
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(
+            max_questions=self.prompt.max_questions,
+            max_options=max(map(len, self.prompt.labels.values())),
+            labeled=False,
+        )
+
+    def render_state(self, state: Any) -> str:
+        try:
+            return _SerializedState(
+                json.dumps(state, ensure_ascii=False, allow_nan=False)
+            )
+        except ValueError as e:
+            raise StructuredDecisionError(f"state: {e}") from e
+
+    def _prompts(self, state: str, asked: list[Any]) -> list[list[int]]:
+        return [self.prompt.token_ids(state, q) for q in asked]
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+    ) -> list[QuestionRead]:
+        if instructions or chat_template_kwargs:
+            raise StructuredDecisionError(
+                "this model reads the checkpoint's own prompt, so it takes no "
+                "instructions or chat_template_kwargs"
+            )
+        # /v1/systemone renders the state with render_state. /v1/decisions
+        # passes its input text as it is.
+        if not isinstance(state, _SerializedState):
+            state = self.render_state(state)
+        asked = [self.prompt.checkpoint_question(q) for q in questions]
+        try:
+            prompts = await self._token_ids(state, asked)
+        except ValueError as e:
+            raise StructuredDecisionError(str(e)) from e
+        for q, ids in zip(asked, prompts):
+            if len(ids) > self.max_prompt_tokens:
+                raise StructuredDecisionError(
+                    f"question {q.name!r}: the prompt has {len(ids)} tokens, more "
+                    f"than the {self.max_prompt_tokens} that max_model_len and the "
+                    "checkpoint's max_input_tokens allow; nothing is truncated"
+                )
+        label_reads = await next_token_label_reads(
+            self.context.engine_client,
+            [tokens_input(ids) for ids in prompts],
+            [
+                SamplingParams(
+                    max_tokens=1,
+                    temperature=0.0,
+                    logprob_token_ids=self.prompt.codes[q.type][: len(q.options)],
+                )
+                for q in asked
+            ],
+            request_id,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            priority=priority,
+        )
+        reads = []
+        for question, q, ids, read in zip(questions, asked, prompts, label_reads):
+            temperature = self.prompt.temperature.get(q.type, 1.0)
+            probs = label_softmax([lp / temperature for lp in read.logprobs])
+            if question.type.name == "noul":
+                # The prompt lists false before true; a noul answers yes, no.
+                probs.reverse()
+            reads.append(
+                QuestionRead(
+                    probs=probs,
+                    # As in transformers.decision, a read is the softmax of the
+                    # option scores. The rest of the vocabulary is not part of
+                    # it, so confidence is the chosen option's probability.
+                    label_mass=1.0,
+                    argmax_is_label=True,
+                    input_tokens=len(ids),
+                    output_tokens=len(read.result.outputs[0].token_ids),
+                )
+            )
+        return reads
+
+
 class SlotLMStrategy(NextTokenStrategy):
     """Slot-readout models: one PrefixLM request per question on `slot_prompt`."""
 
@@ -1645,6 +1772,7 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Qwen3_5ForSlotDecision": SlotLMStrategy,
     "Qwen3_5MoeForConditionalGeneration": NextTokenStrategy,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaCanvasStrategy,
+    "NemotronForDecision": NemotronDecisionStrategy,
 }
 
 

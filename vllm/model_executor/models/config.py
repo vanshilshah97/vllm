@@ -1386,6 +1386,93 @@ class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
             )
 
 
+class NemotronDecisionConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        config = model_config.hf_config
+        config.is_causal = False
+        # The Ministral3 checkpoint keeps its Llama 4 query scaling in RoPE.
+        rope = config.rope_parameters
+        if (beta := rope.get("llama_4_scaling_beta")) is not None:
+            config.llama_4_scaling = {
+                "beta": beta,
+                "original_max_position_embeddings": rope[
+                    "original_max_position_embeddings"
+                ],
+            }
+
+    @staticmethod
+    def _limit_step_tokens(vllm_config: "VllmConfig") -> None:
+        """Keep a step within 32-bit indexing of the widest MLP activation.
+
+        Without a KV cache the engine runs no profile pass at the full step
+        budget. Unless another warmup runs one, as the FlashInfer autotune
+        can, torch.compile sizes the offsets of the fused MLP kernel over
+        `gate_up` (tokens x 2 * `intermediate_size`) from a small warmup
+        batch, and a step above 2**31 elements is then an illegal memory
+        access. Remove this method, its call and its test once
+        https://github.com/vllm-project/vllm/issues/68381 is fixed for every
+        such model.
+        """
+        model_config = vllm_config.model_config
+        intermediate_size = model_config.hf_text_config.intermediate_size
+        max_step_tokens = (2**31 - 1) // (2 * intermediate_size)
+        if (
+            model_config.original_max_model_len is None
+            and model_config.max_model_len > max_step_tokens
+        ):
+            logger.info(
+                "Lowering max_model_len from %d to %d: %s runs at most that "
+                "many tokens per step",
+                model_config.max_model_len,
+                max_step_tokens,
+                model_config.architecture,
+            )
+            model_config.max_model_len = max_step_tokens
+        budget = max(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            model_config.max_model_len,
+        )
+        if budget > max_step_tokens:
+            raise ValueError(
+                f"{model_config.architecture} runs at most {max_step_tokens} "
+                "tokens per step (32-bit indexing of the MLP activation); set "
+                "--max-model-len and --max-num-batched-tokens to at most "
+                f"{max_step_tokens}"
+            )
+
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        model_config = vllm_config.model_config
+        scheduler_config = vllm_config.scheduler_config
+        # Every prompt token attends to the final question and mask, so no
+        # prefix can be reused and each prompt runs in one step.
+        vllm_config.cache_config.enable_prefix_caching = False
+        scheduler_config.enable_chunked_prefill = False
+        scheduler_config.long_prefill_token_threshold = 0
+        # Only the first sampled token reads the prompt.
+        model_config.override_generation_config.setdefault("max_new_tokens", 1)
+        cls._limit_step_tokens(vllm_config)
+        # As EngineArgs does with chunked prefill off, raise the step budget to
+        # --max-model-len so a full prompt fits in one step.
+        if scheduler_config.max_num_batched_tokens < model_config.max_model_len:
+            logger.info(
+                "Raising max_num_batched_tokens from %d to %d: %s prefills each "
+                "prompt in one step",
+                scheduler_config.max_num_batched_tokens,
+                model_config.max_model_len,
+                model_config.architecture,
+            )
+            scheduler_config.max_num_batched_tokens = model_config.max_model_len
+        scheduled = scheduler_config.max_num_scheduled_tokens
+        if scheduled is not None and scheduled < model_config.max_model_len:
+            raise ValueError(
+                f"{model_config.architecture} prefills each prompt in one step, "
+                f"so --max-num-scheduled-tokens ({scheduled}) must be at least "
+                f"--max-model-len ({model_config.max_model_len})"
+            )
+
+
 class NemotronHForCausalLMConfig(VerifyAndUpdateConfig):
     DEFAULT_MAMBA_SSM_CACHE_DTYPE: "MambaDType" = "float32"
     """Only `float32` is known to have no accuracy issues by default."""
@@ -1963,6 +2050,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
+    "NemotronForDecision": NemotronDecisionConfig,
     "NemotronHForCausalLM": NemotronHForCausalLMConfig,
     "NemotronHPuzzleForCausalLM": NemotronHForCausalLMConfig,
     "NemotronH_Nano_VL_V2": NemotronHNanoVLV2Config,

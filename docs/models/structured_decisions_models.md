@@ -8,12 +8,13 @@ used for classification and routing.
 
 ### Text-only Models
 
-| Architecture              | ReadStrategy        | Task             | Head              | Example HF Models       |
-|---------------------------|---------------------|------------------|-------------------|-------------------------|
-| `ClefFlashForJointSchema` | `ClefFlashStrategy` | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash` |
-| `Gemma4ForCausalLM`       | `NextTokenStrategy` | `generate`       | N/A               | `google/gemma-4-E2B-it` |
-| `Qwen3ForCausalLM`        | `NextTokenStrategy` | `generate`       | N/A               | `Qwen/Qwen3-0.6B`, etc. |
-| `Qwen3_5ForSlotDecision`  | `SlotLMStrategy`    | `generate`       | LM head (fp32)    | `baselabs/mammoth-1`    |
+| Architecture              | ReadStrategy               | Task             | Head              | Example HF Models       |
+|---------------------------|----------------------------|------------------|-------------------|-------------------------|
+| `ClefFlashForJointSchema` | `ClefFlashStrategy`        | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash` |
+| `Gemma4ForCausalLM`       | `NextTokenStrategy`        | `generate`       | N/A               | `google/gemma-4-E2B-it` |
+| `NemotronForDecision`     | `NemotronDecisionStrategy` | `generate`       | LM head           |                         |
+| `Qwen3ForCausalLM`        | `NextTokenStrategy`        | `generate`       | N/A               | `Qwen/Qwen3-0.6B`, etc. |
+| `Qwen3_5ForSlotDecision`  | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/mammoth-1`    |
 
 ### Multimodal Models
 
@@ -427,3 +428,40 @@ vllm serve baselabs/mammoth-1
 - `instructions` returns 400, as does any `chat_template_kwargs` other than
   `{"enable_thinking": false}`. `/v1/decisions` reads every question as a
   choice and returns 400 for score levels with the same label.
+
+### NemotronForDecision
+
+`NemotronForDecision` checkpoints are a bidirectional Ministral 3 backbone
+with a vocabulary head. Each question is one forward pass over its own prompt,
+read at the prompt's final mask token. Serving one requires Transformers
+5.23.0 or newer and works without `--trust-remote-code`. `<model>` is the
+checkpoint's local directory or Hugging Face repository:
+
+```bash
+vllm serve <model>
+```
+
+- The checkpoint owns the prompt: `decision_template.jinja` wraps a JSON object
+  with the state, the question and its options, and `decision.json` names the
+  option codes. A question's probabilities are the softmax of its codes'
+  logprobs at the checkpoint's temperature. As in `transformers.decision`, the
+  rest of the vocabulary is not part of a read, so `label_mass` is 1 and
+  `confidence` is the chosen option's probability.
+- `instructions` and `chat_template_kwargs` return 400. `/v1/decisions` gives
+  the model the prompt `/v1/systemone` gives it for the same question; a score
+  whose level labels are distinct and each `true`, `false` or a double-quoted
+  JSON string is read as the choice between those values.
+- Every prompt token attends to the whole prompt, so prefix caching and
+  chunked prefill are off, a `--max-num-batched-tokens` below
+  `--max-model-len` is raised to it, and a smaller
+  `--max-num-scheduled-tokens` is refused. A prompt that does not fit
+  `--max-model-len` or the input limit in `decision.json` returns 400.
+- A step runs at most `(2**31 - 1) // (2 * intermediate_size)` tokens.
+  `--max-model-len` defaults to that when the checkpoint allows more, and a
+  larger `--max-model-len` or `--max-num-batched-tokens` is refused.
+- `decision.json` sets the questions a request can have and, by its option
+  codes, the options of a question, at most 256. `/v1/decisions` also applies
+  its own limits of 200 questions, 255 choices and 10 score levels.
+- A raw generation request reads the prompt for its first token only, so the
+  model's config sets `max_new_tokens` to 1 unless
+  `--override-generation-config` sets it. Send the complete prompt.
