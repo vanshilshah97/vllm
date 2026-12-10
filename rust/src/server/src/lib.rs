@@ -68,10 +68,11 @@ use vllm_llm::{EngineCoreLlm, Llm};
 pub use vllm_metrics::CustomHistogramBuckets;
 use vllm_metrics::METRICS;
 use vllm_text::TextLlm;
+use vllm_text::backend::hf::{ModelSource, resolve_model_file};
 
 use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
 use crate::routes::build_router;
-use crate::routes::decisions::NextTokenReads;
+use crate::routes::decisions::{NemotronReads, NextTokenReads};
 use crate::server_info::ServerInfoSnapshot;
 use crate::state::AppState;
 
@@ -181,6 +182,37 @@ async fn prepare(
     })
 }
 
+/// Load the Nemotron read strategy, each checkpoint file from the source Python
+/// reads it from.
+async fn load_nemotron_reads(
+    config: &ServerConfig,
+    chat: &ChatLlm,
+) -> std::result::Result<NemotronReads, String> {
+    let model = ModelSource {
+        id: config.model.clone(),
+        revision: config.revision.clone(),
+    };
+    let sources = [
+        &model,
+        config.hf_config.as_ref().unwrap_or(&model),
+        &model,
+        config.tokenizer.as_ref().unwrap_or(&model),
+    ];
+    let mut files = [const { None }; 4];
+    for (file, (name, source)) in files.iter_mut().zip(NemotronReads::FILES.iter().zip(sources)) {
+        *file = resolve_model_file(source, name, config.hf_token.as_ref())
+            .await
+            .map_err(|error| format!("{name}: {}", error.as_report()))?;
+    }
+    NemotronReads::load(
+        chat,
+        &files,
+        &config.hf_overrides,
+        config.max_logprobs,
+        Some(chat.text().request_processor().max_model_len() as usize),
+    )
+}
+
 /// Build the shared application state for one configured model, its loaded
 /// `backends`, and its [`Llm`]. When the server drives engine-core itself,
 /// connect to it here and load any static LoRA adapters from `--lora-modules`.
@@ -248,17 +280,9 @@ async fn build_state(
         _ => None,
     };
     let nemotron = match config.decisions_read_strategy {
-        Some(DecisionsReadStrategy::NemotronDecision) => {
-            (crate::routes::decisions::NemotronReads::load(
-                &chat,
-                &config.model,
-                &config.hf_overrides,
-                config.max_logprobs,
-                Some(chat.text().request_processor().max_model_len() as usize),
-            ))
+        Some(DecisionsReadStrategy::NemotronDecision) => (load_nemotron_reads(config, &chat).await)
             .inspect_err(|error| warn!("/v1/systemone is off: {error}"))
-            .ok()
-        }
+            .ok(),
         _ => None,
     };
 

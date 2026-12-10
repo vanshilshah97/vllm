@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::PathBuf;
 
 use futures::future;
 use regex::Regex;
@@ -176,17 +176,27 @@ fn kind_name(kind: &str) -> Option<&'static str> {
 }
 
 impl NemotronReads {
+    /// The checkpoint files `load` reads, in the order it takes their paths.
+    pub(crate) const FILES: [&str; 4] = [
+        "decision.json",
+        "config.json",
+        "decision_template.jinja",
+        "tokenizer.json",
+    ];
+
     /// Read the checkpoint's decision files, like `NemotronDecisionPrompt.__init__`.
     pub(crate) fn load(
         chat: &ChatLlm,
-        model_dir: &str,
+        files: &[Option<PathBuf>; 4],
         hf_overrides: &HfOverrides,
         max_logprobs: Option<i32>,
         max_model_len: Option<usize>,
     ) -> Result<Self, String> {
-        let dir = Path::new(model_dir);
         let read = |name: &str| {
-            std::fs::read_to_string(dir.join(name)).map_err(|e| format!("{name}: {e}"))
+            let path =
+                Self::FILES.iter().position(|f| *f == name).and_then(|i| files[i].as_deref());
+            let path = path.ok_or_else(|| format!("the model has no {name}"))?;
+            std::fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))
         };
         let config: Value =
             serde_json::from_str(&read("decision.json")?).map_err(|e| e.to_string())?;

@@ -22,7 +22,7 @@ pub use self::config::{
     NamedSpecialToken, load_model_config, load_tokenizer_config,
 };
 pub use self::model_files::{
-    HfToken, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource,
+    HfToken, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource, resolve_model_file,
 };
 pub use self::overrides::HfOverrides;
 use crate::backend::{DefaultMaxTokens, GenerationConfigMode, SamplingHints, TextBackend};

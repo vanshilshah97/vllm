@@ -224,6 +224,18 @@ fn materialize_config(
     Ok(file.into_temp_path())
 }
 
+/// Resolve one file of `source` as the tokenizer and config files are resolved:
+/// from a local model directory, else the cached snapshot, else the Hub. `None`
+/// when the source lacks it.
+pub async fn resolve_model_file(
+    source: &ModelSource,
+    filename: &str,
+    hf_token: Option<&HfToken>,
+) -> Result<Option<PathBuf>> {
+    let files = SourceFiles::open(source, RequiredFile::Nothing, hf_token).await?;
+    files.get_optional(filename).await
+}
+
 /// The file a cached snapshot must contain to be used for a source under
 /// `HF_HUB_OFFLINE`.
 #[derive(Debug, Clone, Copy)]
