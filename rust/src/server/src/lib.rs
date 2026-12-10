@@ -252,6 +252,7 @@ async fn build_state(
             (crate::routes::decisions::NemotronReads::load(
                 &chat,
                 &config.model,
+                &config.hf_overrides,
                 config.max_logprobs,
                 None,
             ))

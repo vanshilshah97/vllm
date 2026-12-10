@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use serde_json_fmt::JsonFormat;
 use vllm_chat::ChatLlm;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
+use vllm_text::backend::hf::HfOverrides;
 use vllm_text::{FinishReason, Prompt, TextDecodeOptions, TextOutputStreamExt as _, TextRequest};
 
 use super::next_token::QuestionRead;
@@ -125,6 +126,7 @@ impl NemotronReads {
     pub(crate) fn load(
         chat: &ChatLlm,
         model_dir: &str,
+        hf_overrides: &HfOverrides,
         max_logprobs: Option<i32>,
         max_model_len: Option<usize>,
     ) -> Result<Self, String> {
@@ -134,7 +136,10 @@ impl NemotronReads {
         };
         let config: Value =
             serde_json::from_str(&read("decision.json")?).map_err(|e| e.to_string())?;
-        let hf: Value = serde_json::from_str(&read("config.json")?).map_err(|e| e.to_string())?;
+        let mut hf: Value =
+            serde_json::from_str(&read("config.json")?).map_err(|e| e.to_string())?;
+        // Python reads these keys from the config `--hf-overrides` has patched.
+        hf_overrides.apply(&mut hf);
         if config["noul_options"] != json!(NOUL_OPTIONS) {
             return Err("NemotronForDecision codes false before true".into());
         }
