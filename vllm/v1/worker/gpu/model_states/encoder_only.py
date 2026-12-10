@@ -194,6 +194,10 @@ class EncoderOnlyModelState(DefaultModelState):
         )
         return attn_metadata
 
+    def _capture_max_seq_len(self, input_batch: InputBatch) -> int:
+        """The key-length bound a captured graph's attention is built for."""
+        return self.max_model_len
+
     def _build_encoder_attn_metadata(
         self, input_batch: InputBatch, cudagraph_mode: CUDAGraphMode, for_capture: bool
     ) -> dict[str, Any]:
@@ -208,7 +212,7 @@ class EncoderOnlyModelState(DefaultModelState):
             input_batch.num_scheduled_tokens.max()
         )
         if for_capture:
-            max_seq_len = self.max_model_len
+            max_seq_len = self._capture_max_seq_len(input_batch)
         else:
             max_seq_len = int(input_batch.seq_lens_cpu_upper_bound[:num_reqs].max())
 
