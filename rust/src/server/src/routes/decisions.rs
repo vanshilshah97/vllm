@@ -169,6 +169,7 @@ async fn systemone_nemotron(
         &request.questions,
         reads.max_questions(),
         Some(reads.max_options()),
+        true,
     )?;
     request.check_media(state.chat.supports_multimodal())?;
     if request.joint {

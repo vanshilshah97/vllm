@@ -183,14 +183,18 @@ impl From<&QuestionRead> for QuestionDiagnostics {
 pub(super) fn parse_questions(
     questions: &IndexMap<String, QuestionSpec>,
 ) -> Result<Vec<(String, Question)>, ApiError> {
-    parse_questions_with(questions, MAX_QUESTIONS, None)
+    parse_questions_with(questions, MAX_QUESTIONS, None, false)
 }
 
 /// `parse_questions` with the strategy's limits (Python's `DecisionLimits`).
+/// With `json_values`, instructions, descriptions and levels may be JSON
+/// objects or arrays: the strategy reads the request's raw values, as Python's
+/// `Question.raw`.
 pub(super) fn parse_questions_with(
     questions: &IndexMap<String, QuestionSpec>,
     max_questions: usize,
     max_options: Option<usize>,
+    json_values: bool,
 ) -> Result<Vec<(String, Question)>, ApiError> {
     if questions.is_empty() {
         bail_invalid_request!("questions: needs at least one question");
@@ -200,8 +204,8 @@ pub(super) fn parse_questions_with(
     }
     (questions.iter())
         .map(|(id, spec)| {
-            let question =
-                build_question(id, spec, max_options).map_err(|e| invalid_request!("{e}"))?;
+            let question = build_question(id, spec, max_options, json_values)
+                .map_err(|e| invalid_request!("{e}"))?;
             Ok((id.clone(), question))
         })
         .collect()
@@ -213,6 +217,7 @@ fn build_question(
     id: &str,
     spec: &QuestionSpec,
     max_options: Option<usize>,
+    json_values: bool,
 ) -> Result<Question, String> {
     let qid = format!("'{id}'");
     if !spec.extra.is_empty() {
@@ -235,7 +240,7 @@ fn build_question(
             supported.join(", ")
         ));
     };
-    let options = parse_options(question_type, &qid, &spec.criteria)?;
+    let options = parse_options(question_type, &qid, &spec.criteria, json_values)?;
     if options.is_empty() {
         return Err(format!("question {qid}: needs at least one option"));
     }
@@ -251,7 +256,7 @@ fn build_question(
     }
     let instructions = match &spec.instructions {
         Value::Null => String::new(),
-        instructions => python_str(instructions)
+        instructions => text_of(instructions, json_values)
             .ok_or_else(|| format!("question {qid}: instructions must be text or a number"))?,
     };
     Ok(Question {
@@ -266,10 +271,11 @@ fn parse_options(
     question_type: QuestionType,
     qid: &str,
     criteria: &Value,
+    json_values: bool,
 ) -> Result<Vec<QuestionOption>, String> {
     let description = |value: &Value| match value {
         Value::Null => Ok(None),
-        value => python_str(value)
+        value => text_of(value, json_values)
             .map(Some)
             .ok_or_else(|| format!("question {qid}: descriptions must be text or numbers")),
     };
@@ -324,7 +330,7 @@ fn parse_options(
             };
             (levels.iter())
                 .map(|level| {
-                    let name = python_str(level)
+                    let name = text_of(level, json_values)
                         .ok_or_else(|| format!("question {qid}: levels must be text or numbers"))?;
                     Ok(QuestionOption {
                         name,
@@ -380,6 +386,12 @@ fn python_str(value: &Value) -> Option<String> {
     })
 }
 
+/// `python_str`, or with `json_values` the JSON text of an object or array.
+/// That text is a name only (a score's legend): the prompt reads the raw value.
+fn text_of(value: &Value, json_values: bool) -> Option<String> {
+    python_str(value).or_else(|| json_values.then(|| value.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use expect_test::expect;
@@ -395,7 +407,7 @@ mod tests {
     /// The prompt of one question spec, or its error, as Python's
     /// `build_question` and `prompt` give them.
     fn read(id: &str, question: Value) -> String {
-        match build_question(id, &spec(question), None) {
+        match build_question(id, &spec(question), None, false) {
             Ok(question) => question.prompt(),
             Err(error) => format!("ERR {error}"),
         }
@@ -534,13 +546,15 @@ mod tests {
             "team",
             &spec(json!({"type": "choice", "criteria": {"billing": null, "shipping": null}})),
             None,
+            false,
         )
         .unwrap();
-        let noul = build_question("urgent", &spec(json!({"type": "noul"})), None).unwrap();
+        let noul = build_question("urgent", &spec(json!({"type": "noul"})), None, false).unwrap();
         let score = build_question(
             "tone",
             &spec(json!({"type": "score", "criteria": ["calm", "angry"]})),
             None,
+            false,
         )
         .unwrap();
         let answers = [
