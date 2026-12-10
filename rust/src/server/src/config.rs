@@ -136,6 +136,9 @@ pub enum DecisionsReadStrategy {
     /// Python's `NextTokenStrategy`: each question is one request, read from
     /// the logprobs of the option labels as the reply's first token.
     NextToken,
+    /// Python's `NemotronDecisionStrategy`: the checkpoint's decision prompt,
+    /// read at its mask token; packed reads share the state.
+    NemotronDecision,
 }
 
 /// Which generated outputs to log, like Python's `--enable-log-outputs` and

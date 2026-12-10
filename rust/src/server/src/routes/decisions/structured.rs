@@ -41,6 +41,9 @@ pub struct StructuredDecisionRequest {
     #[serde(default)]
     pub priority: i32,
     pub request_id: Option<String>,
+    /// Read options of the model's strategy (NemotronForDecision: the
+    /// attention layout).
+    pub read_kwargs: Option<serde_json::Map<String, Value>>,
 }
 
 /// One question of a request. Python's `QuestionSpec`.
@@ -180,15 +183,25 @@ impl From<&QuestionRead> for QuestionDiagnostics {
 pub(super) fn parse_questions(
     questions: &IndexMap<String, QuestionSpec>,
 ) -> Result<Vec<(String, Question)>, ApiError> {
+    parse_questions_with(questions, MAX_QUESTIONS, None)
+}
+
+/// `parse_questions` with the strategy's limits (Python's `DecisionLimits`).
+pub(super) fn parse_questions_with(
+    questions: &IndexMap<String, QuestionSpec>,
+    max_questions: usize,
+    max_options: Option<usize>,
+) -> Result<Vec<(String, Question)>, ApiError> {
     if questions.is_empty() {
         bail_invalid_request!("questions: needs at least one question");
     }
-    if questions.len() > MAX_QUESTIONS {
-        bail_invalid_request!("questions: at most {MAX_QUESTIONS} for this model");
+    if questions.len() > max_questions {
+        bail_invalid_request!("questions: at most {max_questions} for this model");
     }
     (questions.iter())
         .map(|(id, spec)| {
-            let question = build_question(id, spec).map_err(|e| invalid_request!("{e}"))?;
+            let question =
+                build_question(id, spec, max_options).map_err(|e| invalid_request!("{e}"))?;
             Ok((id.clone(), question))
         })
         .collect()
@@ -196,7 +209,11 @@ pub(super) fn parse_questions(
 
 /// One question from its spec. Python's `build_question`, after its
 /// `parse_questions` refuses undeclared fields.
-fn build_question(id: &str, spec: &QuestionSpec) -> Result<Question, String> {
+fn build_question(
+    id: &str,
+    spec: &QuestionSpec,
+    max_options: Option<usize>,
+) -> Result<Question, String> {
     let qid = format!("'{id}'");
     if !spec.extra.is_empty() {
         let mut extra: Vec<_> = spec.extra.keys().map(|key| format!("'{key}'")).collect();
@@ -226,7 +243,7 @@ fn build_question(id: &str, spec: &QuestionSpec) -> Result<Question, String> {
     if !options.iter().all(|option| names.insert(&option.name)) {
         return Err(format!("question {qid}: duplicate option names"));
     }
-    let limit = question_type.label_set().len();
+    let limit = max_options.unwrap_or_else(|| question_type.label_set().len());
     if options.len() > limit {
         return Err(format!(
             "question {qid}: at most {limit} options for this model"
@@ -378,7 +395,7 @@ mod tests {
     /// The prompt of one question spec, or its error, as Python's
     /// `build_question` and `prompt` give them.
     fn read(id: &str, question: Value) -> String {
-        match build_question(id, &spec(question)) {
+        match build_question(id, &spec(question), None) {
             Ok(question) => question.prompt(),
             Err(error) => format!("ERR {error}"),
         }
@@ -516,12 +533,14 @@ mod tests {
         let choice = build_question(
             "team",
             &spec(json!({"type": "choice", "criteria": {"billing": null, "shipping": null}})),
+            None,
         )
         .unwrap();
-        let noul = build_question("urgent", &spec(json!({"type": "noul"}))).unwrap();
+        let noul = build_question("urgent", &spec(json!({"type": "noul"})), None).unwrap();
         let score = build_question(
             "tone",
             &spec(json!({"type": "score", "criteria": ["calm", "angry"]})),
+            None,
         )
         .unwrap();
         let answers = [

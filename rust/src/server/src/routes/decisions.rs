@@ -9,6 +9,7 @@
 //! passes the strategy Python's `select_read_strategy` picks for the model
 //! ([`crate::DecisionsReadStrategy`]); without one, this answers 501.
 
+mod nemotron;
 mod next_token;
 mod questions;
 mod structured;
@@ -22,6 +23,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use indexmap::IndexMap;
+pub(crate) use nemotron::NemotronReads;
 pub(crate) use next_token::NextTokenReads;
 use tracing_futures::Instrument as _;
 
@@ -100,6 +102,9 @@ pub async fn systemone(
     request: Result<Json<StructuredDecisionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = request?;
+    if let Some(nemotron) = state.nemotron().cloned() {
+        return systemone_nemotron(state, headers, request, nemotron).await;
+    }
     let reads = (state.decisions()).expect("the route is registered only with a read strategy");
     let ctx = resolve_request_context(&headers, "decision-", request.request_id.as_deref())?;
     let lora_resolution = state.resolve_model_with_loras(request.model.as_deref()).await;
@@ -133,6 +138,73 @@ pub async fn systemone(
     let mut usage = structured::DecisionUsage::default();
     for ((id, question), read) in ids.into_iter().zip(&questions).zip(&reads) {
         answers.insert(id.clone(), structured::answer(question, read));
+        diagnostics.insert(id, read.into());
+        usage.input_tokens += read.input_tokens;
+        usage.output_tokens += read.output_tokens;
+    }
+    Ok(Json(StructuredDecisionResponse {
+        id: request_id,
+        object: "structured_decision",
+        created: unix_timestamp(),
+        model: lora_resolution.response_model(),
+        answers,
+        usage,
+        diagnostics,
+        joint: (),
+    })
+    .into_response())
+}
+
+/// `/v1/systemone` for NemotronForDecision (Python's `NemotronDecisionStrategy`).
+async fn systemone_nemotron(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    request: StructuredDecisionRequest,
+    reads: Arc<NemotronReads>,
+) -> Result<Response, ApiError> {
+    let ctx = resolve_request_context(&headers, "decision-", request.request_id.as_deref())?;
+    let lora_resolution = state.resolve_model_with_loras(request.model.as_deref()).await;
+    lora_resolution.model_names.check(request.model.as_deref())?;
+    let parsed = structured::parse_questions_with(
+        &request.questions,
+        reads.max_questions(),
+        Some(reads.max_options()),
+    )?;
+    request.check_media(state.chat.supports_multimodal())?;
+    if request.joint {
+        bail_invalid_request!(
+            "joint: this model reads each question on its own; joint reads need DiffusionGemma"
+        );
+    }
+    if request.instructions.as_deref().is_some_and(|i| !i.is_empty())
+        || request.chat_template_kwargs.as_ref().is_some_and(|k| !k.is_empty())
+    {
+        bail_invalid_request!(
+            "this model reads the checkpoint's own prompt, so it takes no instructions or \
+             chat_template_kwargs"
+        );
+    }
+    let request_id = ctx.request_id;
+    let span = tracing::info_span!("systemone", request_id = %request_id);
+    let specs: Vec<(&str, &structured::QuestionSpec)> =
+        (request.questions.iter()).map(|(id, spec)| (id.as_str(), spec)).collect();
+    let question_reads = (reads.read(
+        &state.chat,
+        &specs,
+        &request.state,
+        request.read_kwargs.as_ref(),
+        &request_id,
+        lora_resolution.lora_request.clone(),
+        request.priority,
+        request.cache_salt.clone(),
+    ))
+    .instrument(span)
+    .await?;
+    let mut answers = IndexMap::new();
+    let mut diagnostics = IndexMap::new();
+    let mut usage = structured::DecisionUsage::default();
+    for ((id, question), read) in parsed.into_iter().zip(&question_reads) {
+        answers.insert(id.clone(), structured::answer(&question, read));
         diagnostics.insert(id, read.into());
         usage.input_tokens += read.input_tokens;
         usage.output_tokens += read.output_tokens;

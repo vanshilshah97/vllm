@@ -178,7 +178,9 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     ] {
         router = router.route(
             path,
-            if state.decisions().is_some() {
+            if state.decisions().is_some()
+                || (path == "/v1/systemone" && state.nemotron().is_some())
+            {
                 handler
             } else {
                 post(move || async move { not_implemented(unsupported.to_owned()) })

@@ -69,6 +69,8 @@ pub struct AppState {
     has_engine_core_client: bool,
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     decisions: Option<NextTokenReads>,
+    /// NemotronForDecision reads, when the model is one.
+    nemotron: Option<std::sync::Arc<crate::routes::decisions::NemotronReads>>,
 }
 
 impl AppState {
@@ -101,6 +103,7 @@ impl AppState {
             profiler: None,
             has_engine_core_client: false,
             decisions: None,
+            nemotron: None,
         }
     }
 
@@ -114,6 +117,22 @@ impl AppState {
     pub(crate) fn with_decisions(mut self, decisions: Option<NextTokenReads>) -> Self {
         self.decisions = decisions;
         self
+    }
+
+    /// Serve `/v1/systemone` with NemotronForDecision reads.
+    pub(crate) fn with_nemotron(
+        mut self,
+        reads: Option<crate::routes::decisions::NemotronReads>,
+    ) -> Self {
+        self.nemotron = reads.map(std::sync::Arc::new);
+        self
+    }
+
+    /// The NemotronForDecision reads, when the model is one.
+    pub(crate) fn nemotron(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::routes::decisions::NemotronReads>> {
+        self.nemotron.as_ref()
     }
 
     /// How `/v1/decisions` reads the model, when it serves the endpoint.

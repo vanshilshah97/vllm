@@ -245,7 +245,20 @@ async fn build_state(
         Some(DecisionsReadStrategy::NextToken) => (NextTokenReads::probe(&chat))
             .inspect_err(|error| warn!("/v1/systemone and /v1/decisions are off: {error}"))
             .ok(),
-        None => None,
+        _ => None,
+    };
+    let nemotron = match config.decisions_read_strategy {
+        Some(DecisionsReadStrategy::NemotronDecision) => {
+            (crate::routes::decisions::NemotronReads::load(
+                &chat,
+                &config.model,
+                config.max_logprobs,
+                None,
+            ))
+            .inspect_err(|error| warn!("/v1/systemone is off: {error}"))
+            .ok()
+        }
+        _ => None,
     };
 
     let mut state = AppState::new(served_model_names, chat)
@@ -255,7 +268,8 @@ async fn build_state(
         .with_cors(config.cors.clone())
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
-        .with_decisions(decisions);
+        .with_decisions(decisions)
+        .with_nemotron(nemotron);
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
             .with_server_info(server_info.clone())
