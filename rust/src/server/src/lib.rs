@@ -254,7 +254,7 @@ async fn build_state(
                 &config.model,
                 &config.hf_overrides,
                 config.max_logprobs,
-                None,
+                Some(chat.text().request_processor().max_model_len() as usize),
             ))
             .inspect_err(|error| warn!("/v1/systemone is off: {error}"))
             .ok()
