@@ -831,4 +831,19 @@ mod tests {
              \"e\": {}, \"f\": [], \"g\": [-7, 9007199254740993, 1e-05]}"
         );
     }
+
+    /// A float of a request is written back with the digits it came with, as
+    /// Python does. About half of all doubles need 17 digits.
+    #[test]
+    fn floats_survive_reading_and_writing() {
+        let mut bits = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..20_000 {
+            bits ^= bits << 13;
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            let text = python_float((bits >> 11) as f64 / (1_u64 << 53) as f64);
+            let read: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(dumps(&read), text);
+        }
+    }
 }
