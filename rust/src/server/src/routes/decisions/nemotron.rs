@@ -240,7 +240,7 @@ impl NemotronReads {
 
         // Added tokens, longest first (Python's `controls`).
         let mut added_texts: Vec<&str> = added.iter().map(|(t, _)| t.as_str()).collect();
-        added_texts.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+        added_texts.sort_by_key(|text| std::cmp::Reverse(text.chars().count()));
         let controls = if added_texts.is_empty() {
             None
         } else {
