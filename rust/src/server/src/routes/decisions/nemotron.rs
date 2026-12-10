@@ -19,7 +19,6 @@ use std::path::Path;
 use futures::future;
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use serde_json_fmt::JsonFormat;
 use vllm_chat::ChatLlm;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_text::backend::hf::HfOverrides;
@@ -49,14 +48,69 @@ const CONTENT_MARK: &str = "\u{10fffd}NEMOTRON-DECISION-CONTENT\u{10fffd}";
 
 /// Python's `json.dumps(value, ensure_ascii=False)`.
 fn dumps(value: &Value) -> String {
-    JsonFormat::new()
-        .comma(", ")
-        .expect("a valid separator")
-        .colon(": ")
-        .expect("a valid separator")
-        .ascii(false)
-        .format_to_string(value)
-        .expect("a JSON value serializes")
+    let mut out = String::new();
+    write_json(value, &mut out);
+    out
+}
+
+fn write_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Number(number) if number.is_f64() => {
+            out.push_str(&python_float(number.as_f64().expect("an f64 number")));
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (key, item)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&Value::from(key.as_str()).to_string());
+                out.push_str(": ");
+                write_json(item, out);
+            }
+            out.push('}');
+        }
+        // null, booleans, integers and strings: as serde_json writes them.
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// Python's `repr` of a finite float: the shortest digits that round-trip,
+/// positional for a decimal exponent from -4 to 15, else `d.ddde-05`.
+fn python_float(x: f64) -> String {
+    let shortest = format!("{x:e}");
+    let (mantissa, exponent) = shortest.split_once('e').expect("an exponent");
+    let exponent: i32 = exponent.parse().expect("a decimal exponent");
+    if !(-4..16).contains(&exponent) {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        return format!("{mantissa}e{sign}{:02}", exponent.abs());
+    }
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa),
+    };
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    if exponent < 0 {
+        let zeros = "0".repeat((-exponent - 1) as usize);
+        return format!("{sign}0.{zeros}{digits}");
+    }
+    let whole = exponent as usize + 1;
+    if digits.len() <= whole {
+        let zeros = "0".repeat(whole - digits.len());
+        format!("{sign}{digits}{zeros}.0")
+    } else {
+        format!("{sign}{}.{}", &digits[..whole], &digits[whole..])
+    }
 }
 
 /// CPython's float `sum` (compensated, 3.12+).
@@ -713,4 +767,58 @@ fn decode_rows(
         }
     };
     Ok((values, width))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// `json.dumps(value, ensure_ascii=False)` of CPython 3.12 for each value.
+    #[test]
+    fn dumps_writes_what_python_writes() {
+        let floats = [
+            (0.0, "0.0"),
+            (-0.0, "-0.0"),
+            (1.0, "1.0"),
+            (1.5, "1.5"),
+            (100.0, "100.0"),
+            (0.1, "0.1"),
+            (59.9, "59.9"),
+            (0.0001, "0.0001"),
+            (0.00001, "1e-05"),
+            (2.5e-5, "2.5e-05"),
+            (-2.5e-5, "-2.5e-05"),
+            (1e-7, "1e-07"),
+            (1.5e-10, "1.5e-10"),
+            (123e-20, "1.23e-18"),
+            (5e-324, "5e-324"),
+            (123456.789, "123456.789"),
+            (1e15, "1000000000000000.0"),
+            (9.999e15, "9999000000000000.0"),
+            (1234567890123456.0, "1234567890123456.0"),
+            (1e16, "1e+16"),
+            (1e17, "1e+17"),
+            (1e21, "1e+21"),
+            (1.5e300, "1.5e+300"),
+            (12345678901234567890.0, "1.2345678901234567e+19"),
+            (0.30000000000000004, "0.30000000000000004"),
+            (f64::MAX, "1.7976931348623157e+308"),
+        ];
+        for (value, python) in floats {
+            assert_eq!(python_float(value), python, "{value:e}");
+        }
+        let value = json!({
+            "a": [1, 2.0, {"b": null, "c": true, "d": "x\u{e9}\n\"q\""}],
+            "e": {},
+            "f": [],
+            "g": [-7, 9007199254740993_i64, 1e-5],
+        });
+        assert_eq!(
+            dumps(&value),
+            "{\"a\": [1, 2.0, {\"b\": null, \"c\": true, \"d\": \"x\u{e9}\\n\\\"q\\\"\"}], \
+             \"e\": {}, \"f\": [], \"g\": [-7, 9007199254740993, 1e-05]}"
+        );
+    }
 }
