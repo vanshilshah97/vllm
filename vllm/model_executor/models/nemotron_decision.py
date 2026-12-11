@@ -163,39 +163,11 @@ class NemotronPackedReadModelState(EncoderOnlyModelState):
         self.layouts.pop(req_id, None)
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
-        # The encoder attention's own support: a lone unpacked read replays a
-        # FULL graph (`single_read_full_graphs`); a packed read never takes one.
-        return super().get_additional_cg_support()
-
-    def single_read_full_graphs(self) -> bool:
-        """Whether a batch of one read may replay a FULL graph now: not while a
-        packed read is registered, whose sequences a graph cannot replay."""
-        return not self.layouts
-
-    def _capture_max_seq_len(self, input_batch: InputBatch) -> int:
-        # A read in a FULL graph has at most the graph's tokens as keys. With
-        # max_model_len, FA4 plans its schedule (KV splits) for that many keys,
-        # and the replay sums in another order than the same read run eagerly.
-        return int(input_batch.num_tokens_after_padding)
-
-    def prepare_attn(
-        self,
-        input_batch: InputBatch,
-        cudagraph_mode: CUDAGraphMode,
-        *args: Any,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
-        if (
-            cudagraph_mode == CUDAGraphMode.FULL
-            and not kwargs.get("for_capture", False)
-            and input_batch.num_reqs_after_padding > input_batch.num_reqs
-        ):
-            # The padding tokens become the padding request, so FA4 writes every
-            # row a later tile reads (no stale graph-pool memory in a real row).
-            input_batch.query_start_loc[input_batch.num_reqs + 1 :].fill_(
-                input_batch.num_tokens_after_padding
-            )
-        return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        support, backend = super().get_additional_cg_support()
+        if support == AttentionCGSupport.ALWAYS:
+            # A full graph replays the sequences of its capture.
+            return AttentionCGSupport.UNIFORM_BATCH, NemotronPackedReadBackend.__name__
+        return support, backend
 
     def _scheduled_layouts(
         self, input_batch: InputBatch
