@@ -169,8 +169,14 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        single_read_full_graphs: Callable[[str], bool] | None = None,
     ):
         self.vllm_config = vllm_config
+        # Encoder-only reads whose attention can replay a FULL graph for a batch
+        # of one request: called at dispatch with that request's id, False when
+        # its read cannot.
+        self.single_read_full_graphs = single_read_full_graphs
+        self._single_read_descs: list[BatchExecutionDescriptor] = []
         self.decode_request_sizes = decode_request_sizes
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
@@ -407,6 +413,40 @@ class CudaGraphManager:
                 table.extend([desc] * (desc.num_reqs + 1 - len(table)))
             self._decode_descs[decode_key] = table
 
+        if (
+            self.single_read_full_graphs is not None
+            and self.cudagraph_mode.has_full_cudagraphs()
+            and mixed_mode == CUDAGraphMode.PIECEWISE
+            # The graph holds the read plus a padding request.
+            and self.max_num_reqs >= 2
+            # Every DP rank must dispatch to the same graph mode and padding.
+            and self.dp_size == 1
+        ):
+            # One FULL graph per prefill size for one read plus a padding
+            # request, which takes the padding tokens (see the model state's
+            # _build_encoder_attn_metadata); other batches keep the PIECEWISE
+            # graphs. One read has at most max_model_len tokens, so sizes stop
+            # at the first that holds it, and the capture's two dummy requests
+            # must each fit in max_model_len.
+            max_model_len = self.vllm_config.model_config.max_model_len
+            for n in prefill_sizes:
+                if n < 2:
+                    continue
+                if cdiv(n, 2) <= max_model_len:
+                    self._single_read_descs.append(
+                        BatchExecutionDescriptor(
+                            cg_mode=CUDAGraphMode.FULL, num_tokens=n, num_reqs=2
+                        )
+                    )
+                if n >= max_model_len:
+                    break
+            self._capture_descs[CUDAGraphMode.FULL] = sorted(
+                self._capture_descs.get(CUDAGraphMode.FULL, [])
+                + self._single_read_descs,
+                key=lambda d: d.num_tokens,
+                reverse=True,
+            )
+
         for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
             mode_descs = sorted(
                 (d for d in token_keyed_descs if d.cg_mode == mode),
@@ -562,6 +602,7 @@ class CudaGraphManager:
         num_active_loras: int,
         max_query_len: int | None = None,
         num_ubatches: int = 1,
+        req_id: str | None = None,
     ) -> BatchExecutionDescriptor:
         """Find the graph to run a batch with, else an eager descriptor.
 
@@ -569,9 +610,24 @@ class CudaGraphManager:
         length that covers `num_tokens`, which may be padded (e.g. to the DP
         maximum), if that graph holds its requests. Other batches, and decode
         batches no decode graph takes, take the smallest compatible token-keyed
-        graph.
+        graph. A batch of one request `req_id` may take a single-read FULL
+        graph (see `single_read_full_graphs`).
         """
         effective_loras = self._resolve_effective_loras(num_active_loras)
+        if (
+            self._single_read_descs
+            and self._graphs_captured
+            and num_reqs == 1
+            and req_id is not None
+            and num_tokens > 0
+            and effective_loras == 0
+            and num_ubatches == 1
+            and self.single_read_full_graphs is not None
+            and self.single_read_full_graphs(req_id)
+        ):
+            for desc in self._single_read_descs:
+                if desc.num_tokens >= num_tokens:
+                    return desc
         if self._graphs_captured and num_tokens > 0:
             candidates = self._candidates.get((num_tokens, effective_loras), [])
             if uniform_token_count is not None:
@@ -646,6 +702,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        single_read_full_graphs: Callable[[str], bool] | None = None,
     ):
         super().__init__(
             vllm_config,
@@ -655,6 +712,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            single_read_full_graphs=single_read_full_graphs,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []

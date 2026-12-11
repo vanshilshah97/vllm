@@ -774,3 +774,159 @@ def test_segment_lengths_are_checked_when_a_request_is_admitted(
     else:
         with pytest.raises(VLLMValidationError, match=refusal):
             processor.process_inputs("read", prompt, params, ("generate",))
+
+
+@pytest.fixture
+def packed_read_state(monkeypatch):
+    """A packed-read model state without the encoder-only state under it."""
+    from vllm.model_executor.models.nemotron_decision import (
+        NemotronPackedReadModelState,
+    )
+    from vllm.v1.worker.gpu.model_states.encoder_only import EncoderOnlyModelState
+
+    monkeypatch.setattr(EncoderOnlyModelState, "add_request", lambda *args: None)
+    monkeypatch.setattr(EncoderOnlyModelState, "remove_request", lambda *args: None)
+    state = object.__new__(NemotronPackedReadModelState)
+    state.layouts = {}
+    state.encoder_attn_groups = []
+    state.device = torch.device("cpu")
+    return state
+
+
+def test_a_lone_packed_read_takes_no_full_graph(packed_read_state):
+    """A batch of one unpacked read may replay a FULL graph; a packed read, even
+    of one question, may not."""
+    from types import SimpleNamespace
+
+    from vllm import SamplingParams
+    from vllm.model_executor.models.nemotron_packed_layout import SEGMENT_LENGTHS
+
+    def add(req_id, extra_args=None):
+        packed_read_state.add_request(
+            0,
+            SimpleNamespace(
+                req_id=req_id,
+                prompt_token_ids=list(range(10)),
+                sampling_params=SamplingParams(max_tokens=1, extra_args=extra_args),
+            ),
+        )
+
+    add("one-question", {SEGMENT_LENGTHS: [9, 1]})
+    add("plain")
+    assert set(packed_read_state.layouts) == {"one-question"}
+    assert not packed_read_state.single_read_full_graphs("one-question")
+    assert packed_read_state.single_read_full_graphs("plain")
+    packed_read_state.remove_request("one-question")
+    assert packed_read_state.single_read_full_graphs("one-question")
+
+
+@pytest.mark.parametrize(
+    ("splitting_ops", "resolved"),
+    [
+        ([], "FULL_DECODE_ONLY"),
+        (None, "FULL_AND_PIECEWISE"),
+    ],
+)
+def test_packed_reads_keep_mixed_batches_out_of_full_graphs(
+    packed_read_state, splitting_ops, resolved
+):
+    """`cudagraph_mode=FULL` resolves to a mode whose mixed batches, packed
+    reads among them, are not FULL graphs."""
+    from vllm.config import CompilationConfig, CUDAGraphMode
+    from vllm.v1.attention.backend import AttentionCGSupport
+
+    support, backend = packed_read_state.get_additional_cg_support()
+    assert support == AttentionCGSupport.UNIFORM_BATCH
+    if splitting_ops is None:
+        splitting_ops = list(CompilationConfig._attention_ops)
+    compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL, splitting_ops=splitting_ops
+    )
+    mode = compilation_config.resolve_cudagraph_mode_and_sizes(support, backend)
+    assert mode == CUDAGraphMode[resolved]
+    assert mode.mixed_mode() != CUDAGraphMode.FULL
+
+
+@pytest.mark.parametrize(
+    ("cudagraph_mode", "for_capture", "padded"),
+    [
+        ("FULL", False, True),
+        ("FULL", True, False),
+        ("PIECEWISE", False, False),
+    ],
+)
+def test_full_graph_padding_tokens_become_the_padding_request(
+    packed_read_state, monkeypatch, cudagraph_mode, for_capture, padded
+):
+    """A lone read in a FULL graph of two requests gives the padding tokens to
+    the padding request, after the attention metadata is built from the
+    batch's own lengths."""
+    from types import SimpleNamespace
+
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.worker.gpu.model_states.encoder_only import EncoderOnlyModelState
+
+    built = []
+
+    def build(self, input_batch, cudagraph_mode, for_capture):
+        built.append(input_batch.query_start_loc.tolist())
+        return {}
+
+    monkeypatch.setattr(EncoderOnlyModelState, "_build_encoder_attn_metadata", build)
+    input_batch = SimpleNamespace(
+        num_reqs=1,
+        num_reqs_after_padding=2,
+        num_tokens_after_padding=64,
+        query_start_loc=torch.tensor([0, 30, 30], dtype=torch.int32),
+    )
+    packed_read_state._build_encoder_attn_metadata(
+        input_batch, CUDAGraphMode[cudagraph_mode], for_capture
+    )
+    assert built == [[0, 30, 30]]
+    expected = [0, 30, 64] if padded else [0, 30, 30]
+    assert input_batch.query_start_loc.tolist() == expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_padding_request_leaves_the_read_unchanged():
+    """The read's rows are those of the read alone whatever the padding tokens
+    hold, and the padding request's rows are written."""
+    from vllm.v1.attention.backends.fa_utils import (
+        flash_attn_varlen_func,
+        get_flash_attn_version,
+        is_flash_attn_varlen_func_available,
+    )
+
+    if not is_flash_attn_varlen_func_available():
+        pytest.skip("needs FlashAttention")
+    torch.manual_seed(0)
+    num_tokens, read, heads, kv_heads, head_dim = 256, 173, 4, 1, 128
+    q, k, v = (
+        torch.randn(num_tokens, n, head_dim, dtype=torch.bfloat16, device="cuda")
+        for n in (heads, kv_heads, kv_heads)
+    )
+    # Padding tokens hold large values, as stale graph-pool memory may.
+    for tensor in (q, k, v):
+        tensor[read:] = 1000.0
+
+    def attend(q, k, v, cu_seqlens, max_seqlen):
+        out = torch.full_like(q, float("nan"))
+        cu = torch.tensor(cu_seqlens, dtype=torch.int32, device="cuda")
+        flash_attn_varlen_func(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_k=max_seqlen,
+            causal=False,
+            fa_version=get_flash_attn_version(),
+        )
+        return out
+
+    alone = attend(q[:read], k[:read], v[:read], [0, read], read)
+    padded = attend(q, k, v, [0, read, num_tokens], num_tokens)
+    assert torch.equal(padded[:read], alone)
+    assert not padded[read:].isnan().any()

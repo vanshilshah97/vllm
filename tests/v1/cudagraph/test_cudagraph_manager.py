@@ -1524,3 +1524,139 @@ def test_cudagraph_candidates_skip_sizes_exceeding_max_model_len(monkeypatch):
     all_descs = [desc for descs in manager._capture_descs.values() for desc in descs]
     assert all(desc.num_tokens <= 448 for desc in all_descs)
     assert any(desc.num_tokens == 8 for desc in all_descs)
+
+
+def _make_single_read_manager(
+    monkeypatch,
+    cudagraph_mode: CUDAGraphMode = CUDAGraphMode.FULL_AND_PIECEWISE,
+    capture_sizes: list[int] | None = None,
+    max_num_seqs: int = 4,
+    max_model_len: int = 8192,
+    data_parallel_size: int = 1,
+    packed: frozenset[str] = frozenset(),
+) -> gpu_cudagraph_utils.CudaGraphManager:
+    """A manager of an encoder-only model whose lone reads may take FULL
+    graphs, except the requests in `packed`."""
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+    vllm_config = _create_decode_vllm_config(
+        capture_sizes or [1, 8, 64, 512], max_num_seqs=max_num_seqs
+    )
+    vllm_config.model_config.max_model_len = max_model_len
+    vllm_config.parallel_config.data_parallel_size = data_parallel_size
+    manager = gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=cudagraph_mode,
+        decode_query_lens={1: max_num_seqs},
+        single_read_full_graphs=lambda req_id: req_id not in packed,
+    )
+    manager._graphs_captured = True
+    return manager
+
+
+def _single_read_sizes(manager: gpu_cudagraph_utils.CudaGraphManager) -> list[int]:
+    descs = manager._single_read_descs
+    captured = manager._capture_descs.get(CUDAGraphMode.FULL, [])
+    for desc in descs:
+        assert (desc.cg_mode, desc.num_reqs) == (CUDAGraphMode.FULL, 2)
+        assert desc in captured
+    return [desc.num_tokens for desc in descs]
+
+
+@pytest.mark.parametrize(
+    ("cudagraph_mode", "expected"),
+    [
+        (CUDAGraphMode.FULL_AND_PIECEWISE, [8, 64, 512]),
+        # No FULL graphs, so the attention builder is not set up for them.
+        (CUDAGraphMode.PIECEWISE, []),
+        # Mixed batches already take FULL graphs (a model whose attention
+        # supports them); the single-read graphs are for PIECEWISE mixed batches.
+        (CUDAGraphMode.FULL, []),
+        (CUDAGraphMode.FULL_DECODE_ONLY, []),
+    ],
+)
+def test_single_read_full_graphs_need_full_graphs_and_piecewise_mixed_batches(
+    monkeypatch, cudagraph_mode, expected
+):
+    manager = _make_single_read_manager(monkeypatch, cudagraph_mode=cudagraph_mode)
+    assert _single_read_sizes(manager) == expected
+
+
+@pytest.mark.parametrize(
+    ("max_num_seqs", "max_model_len", "data_parallel_size", "expected"),
+    [
+        (4, 8192, 1, [8, 64, 512]),
+        # The graph holds the read and a padding request.
+        (1, 8192, 1, []),
+        # DP ranks could dispatch a lone read FULL against another rank's
+        # PIECEWISE batch.
+        (4, 8192, 2, []),
+        # Sizes stop at the first that holds a read of max_model_len.
+        (4, 64, 1, [8, 64]),
+        (4, 300, 1, [8, 64, 512]),
+        # ... unless its capture's two dummy requests exceed max_model_len.
+        (4, 200, 1, [8, 64]),
+    ],
+)
+def test_single_read_full_graph_sizes(
+    monkeypatch, max_num_seqs, max_model_len, data_parallel_size, expected
+):
+    manager = _make_single_read_manager(
+        monkeypatch,
+        max_num_seqs=max_num_seqs,
+        max_model_len=max_model_len,
+        data_parallel_size=data_parallel_size,
+    )
+    assert _single_read_sizes(manager) == expected
+    for desc in manager._single_read_descs:
+        assert (desc.num_tokens + 1) // 2 <= max_model_len
+
+
+def test_single_read_dispatch_takes_full_graph_only_for_a_lone_unpacked_read(
+    monkeypatch,
+):
+    manager = _make_single_read_manager(monkeypatch, packed=frozenset({"packed"}))
+
+    def dispatch(num_reqs, num_tokens, req_id, num_active_loras=0):
+        return manager.dispatch(
+            num_reqs, num_tokens, None, num_active_loras, req_id=req_id
+        )
+
+    desc = dispatch(1, 30, "read")
+    assert (desc.cg_mode, desc.num_tokens, desc.num_reqs) == (
+        CUDAGraphMode.FULL,
+        64,
+        2,
+    )
+    assert dispatch(1, 64, "read").num_tokens == 64
+    # A packed read, even of one question, replays no FULL graph.
+    assert dispatch(1, 30, "packed").cg_mode == CUDAGraphMode.PIECEWISE
+    # Two reads, an unknown request, and reads past the largest size do not.
+    assert dispatch(2, 30, "read").cg_mode == CUDAGraphMode.PIECEWISE
+    assert dispatch(1, 30, None).cg_mode == CUDAGraphMode.PIECEWISE
+    assert dispatch(1, 600, "read").cg_mode == CUDAGraphMode.NONE
+    # Before capture every batch runs eager.
+    manager._graphs_captured = False
+    assert dispatch(1, 30, "read").cg_mode == CUDAGraphMode.NONE
+
+
+def test_single_read_dispatch_passes_the_request_through_dp_sync(monkeypatch):
+    manager = _make_single_read_manager(monkeypatch, packed=frozenset({"packed"}))
+    for req_id, mode in (
+        ("read", CUDAGraphMode.FULL),
+        ("packed", CUDAGraphMode.PIECEWISE),
+    ):
+        desc, sync = dispatch_cg_and_sync_dp(
+            manager, 1, 30, None, dp_size=1, dp_rank=0, req_id=req_id
+        )
+        assert sync is None
+        assert desc.cg_mode == mode

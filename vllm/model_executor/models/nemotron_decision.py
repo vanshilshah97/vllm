@@ -165,9 +165,16 @@ class NemotronPackedReadModelState(EncoderOnlyModelState):
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
         support, backend = super().get_additional_cg_support()
         if support == AttentionCGSupport.ALWAYS:
-            # A full graph replays the sequences of its capture.
+            # A full graph replays the sequences of its capture, so mixed
+            # batches stay PIECEWISE; a lone unpacked read still takes a FULL
+            # graph (`single_read_full_graphs`).
             return AttentionCGSupport.UNIFORM_BATCH, NemotronPackedReadBackend.__name__
         return support, backend
+
+    def single_read_full_graphs(self, req_id: str) -> bool:
+        """Whether a batch of the one read `req_id` may replay a FULL graph: not
+        a packed read, whose sequences a graph cannot replay."""
+        return req_id not in self.layouts
 
     def _scheduled_layouts(
         self, input_batch: InputBatch
@@ -208,6 +215,18 @@ class NemotronPackedReadModelState(EncoderOnlyModelState):
         attn_metadata = super()._build_encoder_attn_metadata(
             input_batch, cudagraph_mode, for_capture
         )
+        if (
+            cudagraph_mode == CUDAGraphMode.FULL
+            and not for_capture
+            and input_batch.num_reqs_after_padding > input_batch.num_reqs
+        ):
+            # The padding tokens become the padding requests, so FA4 writes every
+            # row a later tile reads (no stale graph-pool memory in a real row).
+            # After the build: the metadata views this buffer, and the builder
+            # sees the batch's own requests and lengths.
+            input_batch.query_start_loc[input_batch.num_reqs + 1 :].fill_(
+                input_batch.num_tokens_after_padding
+            )
         layouts = None if for_capture else self._scheduled_layouts(input_batch)
         if layouts is None:
             return attn_metadata

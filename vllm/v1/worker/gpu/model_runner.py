@@ -825,6 +825,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
+            single_read_full_graphs=getattr(
+                self.model_state, "single_read_full_graphs", None
+            ),
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(
@@ -1958,6 +1961,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            req_id=(
+                next(iter(scheduler_output.num_scheduled_tokens))
+                if num_reqs == 1
+                else None
+            ),
         )
 
         if batch_desc.num_tokens == 0:
